@@ -3242,6 +3242,32 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                 item.setdefault('area_tag_id', item.pop('tag_id_area_ubicacion'))
         return item
 
+    def check_geolocation(self, check_url, checks_data):
+        """Geolocalizacion con la que se hizo el check (metadata del registro del
+        check, tomada del dispositivo), no la del catalogo del area.
+        Devuelve {"latitude", "longitude"} o None si el check no la guardo."""
+        check_id = str(check_url or "").rstrip("/").split("/")[-1]
+        if not check_id:
+            return None
+        for check in checks_data or []:
+            if str(check.get("_id", "")) != check_id:
+                continue
+            geo = check.get("geolocation")
+            if isinstance(geo, dict):
+                geo = geo.get("coordinates") or [geo.get("lat"), geo.get("lng") or geo.get("long")]
+            if not isinstance(geo, (list, tuple)) or len(geo) < 2:
+                return None
+            try:
+                a, b = float(geo[0]), float(geo[1])
+            except (TypeError, ValueError):
+                return None
+            if abs(a) > 90:  # viene como [lng, lat]
+                a, b = b, a
+            if a == 0 and b == 0:
+                return None
+            return {"latitude": a, "longitude": b}
+        return None
+
     def format_bitacora_record(self, record, area_details=False, checks_cache=None):
             areas = record.get("areas", [])
             if not isinstance(areas, list):
@@ -3265,6 +3291,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                 }
                 record_id = str(area.get("url_registro_rondin", ""))
                 detalle = self.format_check_by_id(area_con_contexto, record_id, checks_cache=checks_cache)
+                check_geo = self.check_geolocation(record_id, record.get("checks_data", []))
                 if area_details:
                     detalle = self.get_area_images([detalle], location=record.get("ubicacion", ""))
                     detalle = detalle[0] if detalle else detalle
@@ -3272,6 +3299,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                     "area": area.get("rondin_area", ""),
                     "foto_default_area": self.unlist(areas_default_images.get(area.get('rondin_area', ''))),
                     "detalle": detalle,
+                    "geolocation_check": check_geo,
                 })
 
             incidencias = record.get("incidencias", [])
@@ -3883,6 +3911,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                     {"$project": {
                         "_id": 1,
                         "answers": 1,
+                        "geolocation": 1,
                     }}
                 ],
                 "as": "checks_data"
