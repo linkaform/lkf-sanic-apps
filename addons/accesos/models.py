@@ -543,6 +543,7 @@ class AccesosModel(Base):
             'nombre_area_salida':'663fb45992f2c5afcfe97ca8',
             'nombre_articulo': '663e4730724f688b3059eb39',
             'nombre_del_recorrido': '6645050d873fc2d733961eba',
+            'crear_incidencias_automatico': '6b054279f621f2130d31d298',
             'nombre_empleado': '62c5ff407febce07043024dd',
             'nombre_estado': '663a7dd6e48382c5b12308ff',
             'nombre_grupo':'638a9ab3616398d2e392a9fa',
@@ -1197,6 +1198,7 @@ class AccesosModel(Base):
         self.f.update({
             'areas_del_rondin': '66462aa5d4a4af2eea07e0d1',
             'url_registro_rondin': '6750adb2936622aecd075607',
+            'url_inspeccion_area_rondin': '69df158c24393b4604e5171d',
             'areas': '66462aa5d4a4af2eea07e0d1',
             'tipo_de_item': 'ccccc0000000000000000002',
             'tipo_de_formulario': '6ac43687e43586b5c009d397',
@@ -1205,6 +1207,7 @@ class AccesosModel(Base):
             'comentario_area_rondin': '66462b9d7124d1540f962088',
             'foto_evidencia_area_rondin': '66462b9d7124d1540f962087',
             'nombre_del_recorrido': '6645050d873fc2d733961eba',
+            'crear_incidencias_automatico': '6b054279f621f2130d31d298',
             'url_incidencia_bitacora': '6927eb61d92ecf923b60a0de',
             'duracion_rondin':'6639b47565d8e5c06fe97cf3',
             'duracion_traslado_area':'6760a9581e31b10a38a22f1f',
@@ -1706,6 +1709,8 @@ class AccesosModel(Base):
             'grupo_comentarios_generales': '6927a0cdc03f0f8e5355437a',
             'grupo_comentarios_generales_fecha': '6927a0ea1c378cbd7f60a135',
             'grupo_comentarios_generales_texto': '6927a0ea1c378cbd7f60a136',
+            'grupo_comentarios_generales_evidencia': '6b052817b27ada50a003132e',
+            'grupo_comentarios_generales_documento': '6b057e04ab0f44fb054c8b38',
             'documento_check': '692a1b4e005c84ce5cd5167f',
         })
 
