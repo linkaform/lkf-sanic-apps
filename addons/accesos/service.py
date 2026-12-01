@@ -264,7 +264,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
             envios = config_modulo.get('envios',[])
             perfiles = config_modulo.get('tipos',[])
         except:
-            Perfiles = []
+            perfiles = []
             envios = []
             requerimientos = []
         res = {
