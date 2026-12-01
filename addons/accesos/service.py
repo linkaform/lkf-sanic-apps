@@ -619,11 +619,18 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
         if fecha_caducidad_con_margen < fecha_actual:
             self.LKFException({'msg':"El pase esta vencido, ya paso su fecha de vigencia.","title":'Advertencia'})
 
-        # Validación de tolerancia de entrada para pases de fecha fija
+        # Validación de tolerancia de entrada para pases de fecha fija y para
+        # pases de rango con hora de entrada (la cita es cada dia a esa hora)
         fecha_visita = access_pass.get('fecha_de_expedicion')
         if fecha_visita:
             tipo_visita = access_pass.get('tipo_visita_pase', '')
-            if tipo_visita == 'fecha_fija':
+            hora_entrada_pase = str(access_pass.get('hora_entrada_pase') or '')[:8]
+            rango_con_hora = tipo_visita == 'rango_de_fechas' and bool(hora_entrada_pase)
+            if rango_con_hora:
+                if len(hora_entrada_pase) == 5:
+                    hora_entrada_pase += ':00'
+                fecha_visita = f"{fecha_actual.strftime('%Y-%m-%d')} {hora_entrada_pase}"
+            if tipo_visita == 'fecha_fija' or rango_con_hora:
                 config_accesos = self.get_config_accesos()
                 grupo_requisitos = config_accesos.get('requisitos', [])
 
@@ -10037,6 +10044,10 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
         answers[self.pase_entrada_fields['fecha_desde_hasta']] = access_pass.get('fecha_desde_hasta',now_datetime_out)
         answers[self.pase_entrada_fields['habilitar_vehiculo']]= access_pass.get('habilitar_vehiculo', 'no')
         answers[self.pase_entrada_fields['tipo_visita_pase']] = access_pass.get('tipo_visita_pase','fecha_fija')
+        #---Hora de entrada opcional de los pases de rango: se valida en cada dia del rango
+        hora_entrada_pase = access_pass.get('hora_entrada_pase')
+        if access_pass.get('tipo_visita_pase') == 'rango_de_fechas' and hora_entrada_pase:
+            answers[self.pase_entrada_fields['hora_entrada_pase']] = hora_entrada_pase
         # answers[self.pase_entrada_fields['fecha_fija']] = access_pass.get('fechaFija',now_datetime)
         answers[self.pase_entrada_fields['status_pase']] = access_pass.get('status_pase',"").lower()
         answers[self.pase_entrada_fields['tema_cita']] = access_pass.get('tema_cita',access_pass.get('motivo',"") )
@@ -11595,6 +11606,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                 'ubicaciones': f"$answers.{self.pase_entrada_fields['ubicaciones']}",
                 'habilitar_vehiculo': {"$ifNull": [f"$answers.{self.pase_entrada_fields['habilitar_vehiculo']}", True]},
                 'tipo_visita_pase': f"$answers.{self.mf['tipo_visita_pase']}",
+                'hora_entrada_pase': f"$answers.{self.mf['hora_entrada_pase']}",
                 'acompanantes': f"$answers.{self.pase_entrada_fields['acompanantes']}",
                 'acompanantes_grupo': f"$answers.{self.pase_entrada_fields['acompanantes_grupo']}",
                 'url_padre': f"$answers.{self.pase_entrada_fields['url_padre']}",
