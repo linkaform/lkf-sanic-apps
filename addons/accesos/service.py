@@ -2581,6 +2581,19 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
             status = {'status_code': 400, 'type': 'error', 'msg': response, 'data': {}}
         return status
 
+    def record_detail_url(self, record_id):
+        """ Liga al detalle de un registro en LinkaForm. """
+        return f"{self.settings.config.get('WEB_PROTOCOL','https')}://{self.settings.config.get('WEB_HOST','app.linkaform.com')}/#/records/detail/{record_id}"
+
+    def origen_rondin_label(self, nombre_recorrido='', folio=''):
+        """
+        Texto del campo Origen de una incidencia generada en un rondin:
+        "Rondín: <nombre del recorrido> | <folio del rondin>". El front reconoce el
+        prefijo "Rondín" para abrir el panel del rondin con url_registro_padre.
+        """
+        partes = [p for p in (nombre_recorrido, folio) if p]
+        return f"Rondín: {' | '.join(partes)}" if partes else 'Rondín'
+
     def crear_incidencia_desde_rondin(self, record_id, index, fecha=None, comentario=None):
         """
         Crea en Bitacora de Incidencias el registro de una incidencia que quedo solo en el
@@ -2603,7 +2616,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
             index = int(index)
             rondin = self.cr.find_one(
                 {'_id': ObjectId(record_id), 'form_id': self.BITACORA_RONDINES, 'deleted_at': {'$exists': False}},
-                {'answers': 1}
+                {'answers': 1, 'folio': 1}
             )
         except Exception as e:
             return {'status_code': 400, 'type': 'error', 'msg': f'Parametros invalidos: {e}', 'data': {}}
@@ -2646,6 +2659,11 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                 self.incidence_fields['area_incidencia']: area,
             },
             self.incidence_fields['estatus']: 'abierto',
+            # Traceback al rondin que la origino: "Rondín: <recorrido> | <folio>" + liga al registro
+            self.incidence_fields['origen_incidencia']: self.origen_rondin_label(
+                self.unlist((answers_rondin.get(self.CONFIGURACION_RECORRIDOS_OBJ_ID, {}) or {}).get(self.mf['nombre_del_recorrido'], '')),
+                rondin.get('folio', '')),
+            self.incidence_fields['url_registro_padre']: self.record_detail_url(record_id),
             self.incidence_fields['prioridad_incidencia']: 'leve',
             self.incidence_fields['notificacion_incidencia']: 'no',
             self.incidence_fields['fecha_hora_incidencia']: self.unlist(row.get(self.f['fecha_hora_incidente_bitacora'], '')),
@@ -2658,7 +2676,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
         if res.get('status_code') not in (200, 201, 202) or not incidencia_id:
             return {'status_code': 400, 'type': 'error', 'msg': res, 'data': {}}
 
-        url = f"{self.settings.config.get('WEB_PROTOCOL','https')}://{self.settings.config.get('WEB_HOST','app.linkaform.com')}/#/records/detail/{incidencia_id}"
+        url = self.record_detail_url(incidencia_id)
         self.cr.update_one(
             {'_id': ObjectId(record_id), 'form_id': self.BITACORA_RONDINES},
             {'$set': {f"answers.{grupo}.{index}.{self.f['url_incidencia_bitacora']}": url}}
@@ -4002,8 +4020,12 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
             format_response = self.format_rondin_checks(response, record_id)
         return format_response
 
-    def get_bitacora(self, date_from=None, date_to=None, area_details=False, limit: int = 15, offset: int = 0, ubicacion: str = "", nombre_rondin: str = "",locations=[], facets=[], paginated=False):
+    def get_bitacora(self, date_from=None, date_to=None, area_details=False, limit: int = 15, offset: int = 0, ubicacion: str = "", nombre_rondin: str = "",locations=[], facets=[], paginated=False, record_id=None):
         match_filters = self.rondines_bitacora_base_match(date_from, date_to, ubicacion, nombre_rondin, locations)
+        if record_id and ObjectId.is_valid(str(record_id)):
+            # Un solo rondin (p. ej. abrir su panel desde la incidencia que origino): sin filtro de fechas
+            match_filters.pop('created_at', None)
+            match_filters['_id'] = ObjectId(record_id)
         facet_conditions = self.build_facets_match(self.rondines_bitacora_search_fields(), facets)
         if facet_conditions:
             match_filters["$and"] = facet_conditions
@@ -13121,6 +13143,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
             match_query["$and"] = facet_conditions
         project = {
                 'folio': '$folio',
+                'created_at': '$created_at',
                 'reporta_incidencia': f"$answers.{self.incidence_fields['reporta_incidencia_catalog']}.{self.incidence_fields['reporta_incidencia']}",
                 'fecha_hora_incidencia':f"$answers.{self.incidence_fields['fecha_hora_incidencia']}",
                 'ubicacion_incidencia': f"$answers.{self.incidence_fields['ubicacion_incidencia_catalog']}.{self.incidence_fields['ubicacion_incidencia']}",
@@ -13134,6 +13157,8 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                 'evidencia_incidencia':f"$answers.{self.incidence_fields['evidencia_incidencia']}",
                 'documento_incidencia':f"$answers.{self.incidence_fields['documento_incidencia']}",
                 'prioridad_incidencia':f"$answers.{self.incidence_fields['prioridad_incidencia']}",
+                'origen_incidencia':f"$answers.{self.incidence_fields['origen_incidencia']}",
+                'url_registro_padre':f"$answers.{self.incidence_fields['url_registro_padre']}",
                 'notificacion_incidencia':f"$answers.{self.incidence_fields['notificacion_incidencia']}",
                 'total_deposito_incidencia':f"$answers.{self.incidence_fields['total_deposito_incidencia']}",
                 'datos_deposito_incidencia':f"$answers.{self.incidence_fields['datos_deposito_incidencia']}",
@@ -13194,7 +13219,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
             return r
 
         if limit is not None:
-            page = self.facet_list_page(match_query, project, {'folio': -1}, limit, skip)
+            page = self.facet_list_page(match_query, project, {'created_at': -1}, limit, skip)
             page['records'] = [format_incidencia(r) for r in self.format_cr(page['records'])]
             return page
 
@@ -13202,7 +13227,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
         query = [
             {'$match': match_query },
             {'$project': project},
-            {'$sort':{'folio':-1}}
+            {'$sort':{'created_at':-1}}
         ]
         result = self.format_cr_result(self.cr.aggregate(query))
         return [format_incidencia(r) for r in self.format_cr(result)]

@@ -1854,6 +1854,7 @@ async def get_get_bitacora(request: Request):
         locations=_lista(p.get("locations")),
         facets=p.get("facets", []) or [],
         paginated=_bool_param(p.get("paginated"), default=False),
+        record_id=p.get("record_id") or None,
     )
     return json({"data": response}, status=200)
 
