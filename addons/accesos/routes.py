@@ -3108,6 +3108,27 @@ async def post_restaurar_password_empleado(request: Request):
     return json({"data": response}, status=200)
 
 
+@accesos_bp.post("/empleados/get_centros_empleado")
+async def post_get_centros_empleado(request: Request):
+    response = await asyncio.to_thread(service.get_centros_empleado, _ocr_payload(request).get("empleado_id"))
+    return json({"data": response}, status=200)
+
+
+@accesos_bp.post("/empleados/update_centros_empleado")
+async def post_update_centros_empleado(request: Request):
+    p = _ocr_payload(request)
+    response = await asyncio.to_thread(service.update_centros_empleado, p.get("empleado_id"), p.get("centros"))
+    return json({"data": response}, status=200)
+
+
+@accesos_bp.post("/empleados/list_nomina_empleado")
+async def post_list_nomina_empleado(request: Request):
+    p = _ocr_payload(request)
+    response = await asyncio.to_thread(service.list_nomina_empleado, p.get("empleado_id"),
+                                       p.get("limit", 25), p.get("offset", 0))
+    return json({"data": response}, status=200)
+
+
 # ---------------------------------------------------------------------------
 # Contratistas · Mi Empresa (ME-01-B). Script puente: empresa_sdk.py
 # ---------------------------------------------------------------------------
