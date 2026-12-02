@@ -264,7 +264,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
             envios = config_modulo.get('envios',[])
             perfiles = config_modulo.get('tipos',[])
         except:
-            Perfiles = []
+            perfiles = []
             envios = []
             requerimientos = []
         res = {
@@ -619,11 +619,18 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
         if fecha_caducidad_con_margen < fecha_actual:
             self.LKFException({'msg':"El pase esta vencido, ya paso su fecha de vigencia.","title":'Advertencia'})
 
-        # Validación de tolerancia de entrada para pases de fecha fija
+        # Validación de tolerancia de entrada para pases de fecha fija y para
+        # pases de rango con hora de entrada (la cita es cada dia a esa hora)
         fecha_visita = access_pass.get('fecha_de_expedicion')
         if fecha_visita:
             tipo_visita = access_pass.get('tipo_visita_pase', '')
-            if tipo_visita == 'fecha_fija':
+            hora_entrada_pase = str(access_pass.get('hora_entrada_pase') or '')[:8]
+            rango_con_hora = tipo_visita == 'rango_de_fechas' and bool(hora_entrada_pase)
+            if rango_con_hora:
+                if len(hora_entrada_pase) == 5:
+                    hora_entrada_pase += ':00'
+                fecha_visita = f"{fecha_actual.strftime('%Y-%m-%d')} {hora_entrada_pase}"
+            if tipo_visita == 'fecha_fija' or rango_con_hora:
                 config_accesos = self.get_config_accesos()
                 grupo_requisitos = config_accesos.get('requisitos', [])
 
@@ -10170,6 +10177,17 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
             autorizado_por = {self.pase_entrada_fields['autorizado_por']:first_name}
         return autorizado_por
 
+    def _forma_pase_tiene_campo(self, field_id):
+        """ True si la forma Pase de Entrada de la cuenta tiene el campo. Si no se
+        puede consultar, False: el dato opcional simplemente no se guarda. """
+        try:
+            forma = self.lkf_api.get_form_id_fields(self.PASE_ENTRADA)
+            forma = forma[0] if isinstance(forma, list) else forma
+            return any(f.get('field_id') == field_id for f in (forma or {}).get('fields', []))
+        except Exception as e:
+            print(f'No se pudo leer la forma de pase de entrada: {e}')
+            return False
+
     def access_pass_create_ics(self, access_pass, answers, ics_invitation=False):
         """
         Crea archivo para envio de invitacion a google calenar
@@ -10345,6 +10363,11 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
         answers[self.pase_entrada_fields['fecha_desde_hasta']] = access_pass.get('fecha_desde_hasta',now_datetime_out)
         answers[self.pase_entrada_fields['habilitar_vehiculo']]= access_pass.get('habilitar_vehiculo', 'no')
         answers[self.pase_entrada_fields['tipo_visita_pase']] = access_pass.get('tipo_visita_pase','fecha_fija')
+        #---Hora de entrada opcional de los pases de rango: se valida en cada dia del rango
+        hora_entrada_pase = access_pass.get('hora_entrada_pase')
+        if (access_pass.get('tipo_visita_pase') == 'rango_de_fechas' and hora_entrada_pase
+                and self._forma_pase_tiene_campo(self.pase_entrada_fields['hora_entrada_pase'])):
+            answers[self.pase_entrada_fields['hora_entrada_pase']] = hora_entrada_pase
         # answers[self.pase_entrada_fields['fecha_fija']] = access_pass.get('fechaFija',now_datetime)
         answers[self.pase_entrada_fields['status_pase']] = access_pass.get('status_pase',"").lower()
         answers[self.pase_entrada_fields['tema_cita']] = access_pass.get('tema_cita',access_pass.get('motivo',"") )
@@ -11903,6 +11926,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                 'ubicaciones': f"$answers.{self.pase_entrada_fields['ubicaciones']}",
                 'habilitar_vehiculo': {"$ifNull": [f"$answers.{self.pase_entrada_fields['habilitar_vehiculo']}", True]},
                 'tipo_visita_pase': f"$answers.{self.mf['tipo_visita_pase']}",
+                'hora_entrada_pase': f"$answers.{self.mf['hora_entrada_pase']}",
                 'acompanantes': f"$answers.{self.pase_entrada_fields['acompanantes']}",
                 'acompanantes_grupo': f"$answers.{self.pase_entrada_fields['acompanantes_grupo']}",
                 'url_padre': f"$answers.{self.pase_entrada_fields['url_padre']}",
@@ -18498,6 +18522,40 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
             return True
         return False
 
+    @staticmethod
+    def normalizar_fecha(valor, campo=''):
+        """
+        Normaliza una fecha a 'YYYY-MM-DD' para un campo tipo fecha de LinkaForm.
+
+        LinkaForm rechaza el registro completo ("Este campo debe ser una
+        fecha") si un campo fecha trae otro formato, y la vigencia de licencia
+        a veces llega como la lee la IA (p. ej. "2034-2034"). Misma regla que
+        normalizarFecha del front (clave10/src/lib/utils.ts):
+          - 'YYYY-MM-DD' (lo que siga a la fecha se ignora) o 'D/M/YYYY' con
+            separador '/', '.' o '-'.
+          - La fecha debe existir (31/02 no sirve).
+        Si no sirve regresa '' y deja log: nunca rechaza el alta. No valida
+        que la fecha esté vencida; eso es solo aviso en el front.
+        """
+        v = str(valor or '').strip()
+        if not v:
+            return ''
+        iso = re.match(r'^(\d{4})-(\d{1,2})-(\d{1,2})', v)
+        dmy = None if iso else re.match(r'^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})$', v)
+        if iso:
+            y, m, d = iso.groups()
+        elif dmy:
+            d, m, y = dmy.groups()
+        else:
+            y = m = d = None
+        if y:
+            try:
+                return date(int(y), int(m), int(d)).isoformat()
+            except ValueError:
+                pass
+        print(f'===== log: fecha no valida en {campo or "campo fecha"}: {valor!r}; se guarda vacia')
+        return ''
+
     def update_information_transportista(self, data):
         f = self.pass_fields_transportista
         record_id  = data.get('record_id')
@@ -18515,7 +18573,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                 f['conductor_nombre']:           conductor.get('nombre', ''),
                 f['conductor_no_licencia']:      conductor.get('licencia', ''),
                 f['conductor_lugar_expedicion']: conductor.get('lugar_expedicion', ''),
-                f['conductor_vigencia']:         conductor.get('vigencia', ''),
+                f['conductor_vigencia']:         self.normalizar_fecha(conductor.get('vigencia'), 'conductor_vigencia'),
                 f['conductor_rfc']:              conductor.get('rfc', ''),
                 f['conductor_foto_licencia']:    [{'file_name': foto.get('file_name', ''), 'file_url': foto['file_url']}] if foto.get('file_url') else [],
             })
@@ -18526,7 +18584,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                 f['ayudante_nombre']:            ayudante.get('nombre', ''),
                 f['ayudante_no_licencia']:       ayudante.get('licencia', ''),
                 f['ayudante_lugar_expedicion']:  ayudante.get('lugar_expedicion', ''),
-                f['ayudante_vigencia']:          ayudante.get('vigencia', ''),
+                f['ayudante_vigencia']:          self.normalizar_fecha(ayudante.get('vigencia'), 'ayudante_vigencia'),
                 f['ayudante_foto_licencia']:     [{'file_name': foto.get('file_name', ''), 'file_url': foto['file_url']}] if foto.get('file_url') else [],
             })
 
@@ -19708,7 +19766,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
             f['telefono_conductor']:    conductor.get('celular') or '',
             f['ayudante']:              conductor.get('acompanante', ''),
             f['num_licencia']:          conductor.get('no_licencia', ''),
-            f['vigencia_licencia']:     conductor.get('vigencia_licencia', ''),
+            f['vigencia_licencia']:     self.normalizar_fecha(conductor.get('vigencia_licencia'), 'vigencia_licencia'),
             f['rfc_conductor']:         conductor.get('rfc', ''),
             f['firma_conductor']:       firma,
             f['proveedor_cliente']:     embarque.get('proveedor_cliente', ''),
