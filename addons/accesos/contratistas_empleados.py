@@ -23,7 +23,14 @@ Detalle del empleado (ME-04-B):
 - Configuraciones: QR (id del empleado; inactivo si está desactivado o vetado),
   veto con motivo, preferencias (sin efecto todavía salvo Disponible para
   contratos) y restaurar contraseña (UsersAdmin.reset_password).
-- Centros múltiples con áreas quedan para ME-02: aquí solo centro_trabajo.
+- Centros (ME-04): centros de trabajo con sus áreas, el predeterminado y el
+  permiso por centro se guardan en la forma existente configuracion_areas_y_empleados
+  (la misma que lee Accesos para casetas y permisos). Una ubicación sin área = todas
+  sus áreas. centro_trabajo del empleado queda como el predeterminado.
+- Marcas IA (ME-04): un dato lleva la marca si coincide con lo que leyó la IA en sus
+  documentos del alta (lectura_ia {tipo, datos}).
+- Nómina (ME-04): XML CFDI de nómina en sus documentos o en los de su empresa; se
+  relacionan con el empleado por RFC o CURP del receptor.
 
 Contratos del empleado (ME-05-B):
 - El contrato guarda un renglón por (empleado, perfil). Ligar, editar perfiles
@@ -38,8 +45,10 @@ import csv
 import io
 import re
 import unicodedata
+import xml.etree.ElementTree as ET
 
 import requests
+import simplejson
 
 from .contratistas_contratos import ESTATUS as ESTATUS_CONTRATO
 from .contratistas_contratos import _fecha, _int, _num, label, opt
@@ -83,6 +92,83 @@ URGENCIA = ["Rechazado", "Vencido", "Por subir", "Por revisar", "Aceptado"]
 ESTADO_MOTOR_A_DOC = {"Cumplido": "Aceptado", "En ceros": "Aceptado", "Por revisar": "Por revisar",
                       "Rechazado": "Rechazado", "Vencido": "Vencido", "Por subir": "Por subir"}
 TIPOS_DOC_EMPLEADO = ["INE", "CURP", "Comprobante de domicilio", "Constancia de situación fiscal", "CV", "Otro"]
+CAMPOS_IA = ("nombre", "curp", "rfc", "nss")
+MAX_NOMINA_XML = 300
+
+# Forma configuracion_areas_y_empleados (catálogo de áreas dentro del grupo Áreas).
+CONF_AREAS = {
+    "empleado_nombre": "62c5ff407febce07043024dd",
+    "empleado_rfc": "663bcbe2274189281359eb71",
+    "areas": "663cf9d77500019d1359eb9f",
+    "ubicacion": "663e5c57f5b8a7ce8211ed0b",
+    "area": "663e5d44f5b8a7ce8211ed0f",
+    "marcar_como": "6653f2d49c6d89925dc04b27",
+    "permiso": "6ad7eb02fe424836b2b5620d",
+}
+PERMISOS = ("Lectura", "Escritura")
+
+
+def centros_de_items(items, cat_obj, f=CONF_AREAS):
+    """Grupo Áreas -> {ubicacion: {areas, todas, predeterminado, escritura}}.
+    Una ubicación sin área es acceso a todas sus áreas (como get_user_booth)."""
+    out = {}
+    for it in items or []:
+        cat = it.get(cat_obj) or {}
+        loc = _uno(cat.get(f["ubicacion"]))
+        if not loc:
+            continue
+        area = _uno(cat.get(f["area"]))
+        c = out.setdefault(loc, {"areas": [], "todas": False, "predeterminado": False, "escritura": False})
+        if it.get(f["marcar_como"]) == "default":
+            c["predeterminado"] = True
+        if it.get(f["permiso"]) != "solo_lectura":
+            c["escritura"] = True
+        if not area:
+            c["todas"] = True
+        elif area not in c["areas"]:
+            c["areas"].append(area)
+    return out
+
+
+def items_de_centros(centros, cat_obj, areas_de, f=CONF_AREAS):
+    """Lo que manda el front -> grupo Áreas. Todas las áreas (o ninguna) se guarda
+    como la ubicación sola, para que las áreas nuevas también cuenten."""
+    items = []
+    for c in centros:
+        loc = c["nombre"]
+        todas = areas_de.get(loc) or []
+        sel = [a for a in todas if a in (c.get("areas") or [])]
+        base = {f["marcar_como"]: "default" if c.get("predeterminado") else "normal",
+                f["permiso"]: "escritura" if c.get("permiso") == "Escritura" else "solo_lectura"}
+        if not sel or len(sel) == len(todas):
+            items.append({cat_obj: {f["ubicacion"]: loc}, **base})
+        else:
+            items.extend({cat_obj: {f["ubicacion"]: loc, f["area"]: a}, **base} for a in sel)
+    return items
+
+
+def leer_cfdi_nomina(contenido):
+    """CFDI de nómina (3.3/4.0 con complemento nomina12) -> dict o None."""
+    try:
+        raiz = ET.fromstring(contenido)
+    except ET.ParseError:
+        return None
+    loc = lambda el: el.tag.rsplit("}", 1)[-1]  # noqa: E731
+    if loc(raiz) != "Comprobante":
+        return None
+    out = {"total": _num(raiz.get("Total")), "fecha": (raiz.get("Fecha") or "")[:10]}
+    for el in raiz.iter():
+        n = loc(el)
+        if n == "Receptor" and el.get("Rfc"):
+            out["rfc"] = el.get("Rfc").upper()
+        elif n == "Nomina":
+            out.update({"fecha_pago": el.get("FechaPago"), "inicio": el.get("FechaInicialPago"),
+                        "fin": el.get("FechaFinalPago")})
+        elif n == "Receptor" and el.get("Curp"):
+            out["curp"] = el.get("Curp").upper()
+        elif n == "TimbreFiscalDigital":
+            out["uuid"] = (el.get("UUID") or "").upper()
+    return out if out.get("fecha_pago") else None
 
 PROMPT_EMPLEADO = """Analiza el documento adjunto. Es un documento personal de un empleado en México.
 
@@ -306,6 +392,9 @@ class EmpleadosMixin:
         rec, editable = self._emp_get(empleado_id)
         out = self.emp_out(rec)
         a = rec.get("answers") or {}
+        ia = self._emp_ia(out)
+        if ia:
+            out["ia"] = ia
         return {**out, **self._emp_generales(a, out), "preferencias": self._emp_preferencias(a, out),
                 "qr_activo": out["estatus"] == "Activo" and not out.get("vetado"), "editable": editable,
                 # R-07: solo informativo; bloquear pases o check-in queda para después.
@@ -938,6 +1027,190 @@ class EmpleadosMixin:
         except Exception as e:  # noqa: BLE001
             self._emp_error(f"No se pudo restaurar la contraseña: {ua._error_text(e)[:300]}", 409)
         return {"enviado": True, "email": d["usuario"]["email"]}
+
+    # -------------------------------------------------- detalle: marcas IA
+
+    def _emp_ia(self, out):
+        """{campo: tipo de documento} de los datos que coinciden con lo que leyó la IA
+        en los documentos del empleado (el más reciente gana)."""
+        if not self.DOCUMENTOS_FORM:
+            return {}
+        fd = self.ctr_f["documentos_de_cumplimiento"]
+        ia = {}
+        for d in self._ctr_find(self.DOCUMENTOS_FORM, {f"answers.{fd['dueno_empleado_id']}": out["id"],
+                                                       f"answers.{fd['lectura_ia']}": {"$nin": [None, ""]}},
+                                sort=[("updated_at", -1)], limit=50):
+            try:
+                lectura = simplejson.loads((d.get("answers") or {}).get(fd["lectura_ia"]) or "null")
+            except ValueError:
+                continue
+            datos = (lectura or {}).get("datos") if isinstance(lectura, dict) else None
+            tipo = (lectura or {}).get("tipo") if isinstance(lectura, dict) else None
+            if not isinstance(datos, dict) or not tipo:
+                continue
+            for k in CAMPOS_IA:
+                if k not in ia and datos.get(k) and _norm(datos[k]) == _norm(out.get(k)):
+                    ia[k] = tipo
+        return ia
+
+    # ------------------------------------------------------ detalle: centros
+
+    def _emp_conf_areas(self, rec):
+        """Registro de configuracion_areas_y_empleados del empleado (por nombre y RFC)."""
+        emp = self.Employee
+        if not getattr(emp, "CONF_AREA_EMPLEADOS", None):
+            self._emp_error("La forma Configuración de áreas y empleados no está instalada en esta cuenta.", 409)
+        a = rec.get("answers") or {}
+        nombre = a.get(emp.employee_fields["worker_name"]) or ""
+        rfc = a.get(emp.employee_fields["rfc"]) or ""
+        base = f"answers.{emp.EMPLOYEE_OBJ_ID}"
+        match = {f"{base}.{CONF_AREAS['empleado_nombre']}": nombre}
+        if rfc:
+            match["$or"] = [{f"{base}.{CONF_AREAS['empleado_rfc']}": {"$in": [rfc, [rfc]]}},
+                            {f"{base}.{CONF_AREAS['empleado_rfc']}": {"$in": [None, "", []]}}]
+        return self._ctr_find(emp.CONF_AREA_EMPLEADOS, match, one=True, sort=[("updated_at", -1)]) if nombre else None
+
+    def _emp_catalogo_centros(self):
+        """Ubicaciones con ciudad y sus áreas (nombre y tipo), ordenadas."""
+        L = self.Location
+        centros = {}
+        for r in self.cr.find({"form_id": L.UBICACIONES, "deleted_at": {"$exists": False}},
+                              {"answers": 1}):
+            a = r.get("answers") or {}
+            nombre = _uno(a.get(L.f["location"]))
+            if not nombre:
+                continue
+            cobj = getattr(L, "CONTACTO_CAT_OBJ_ID", None)
+            contacto = a.get(cobj) if cobj and isinstance(a.get(cobj), dict) else {}
+            centros[nombre] = {"id": str(r["_id"]), "nombre": nombre,
+                               "ciudad": _uno(contacto.get(L.f.get("city", ""))) or "", "areas": []}
+        tipo_path = f"answers.{L.TIPO_AREA_OBJ_ID}.{L.f['tipo_de_area']}" if getattr(L, "TIPO_AREA_OBJ_ID", None) else None
+        proy = {"answers": 1}
+        for r in self.cr.find({"form_id": L.AREAS_DE_LAS_UBICACIONES, "deleted_at": {"$exists": False}}, proy):
+            a = r.get("answers") or {}
+            loc = _uno((a.get(L.UBICACIONES_CAT_OBJ_ID) or {}).get(L.f["location"]))
+            area = _uno(a.get(L.f["area"]))
+            if not loc or not area or loc not in centros:
+                continue
+            tipo = _uno((a.get(L.TIPO_AREA_OBJ_ID) or {}).get(L.f["tipo_de_area"])) if tipo_path else None
+            if not any(x["nombre"] == area for x in centros[loc]["areas"]):
+                centros[loc]["areas"].append({"nombre": area, "tipo": tipo or "Área"})
+        for c in centros.values():
+            c["areas"].sort(key=lambda x: _norm(x["nombre"]))
+        return sorted(centros.values(), key=lambda c: _norm(c["nombre"]))
+
+    def get_centros_empleado(self, empleado_id):
+        """Pestaña Centros: todos los centros de la cuenta con lo asignado al empleado."""
+        rec, editable = self._emp_get(empleado_id)
+        emp = self.Employee
+        conf = self._emp_conf_areas(rec)
+        cat_obj = self.Location.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID
+        asignados = centros_de_items(((conf or {}).get("answers") or {}).get(CONF_AREAS["areas"]), cat_obj)
+        catalogo = self._emp_catalogo_centros()
+        if not asignados:
+            # Sin configuración: el centro de trabajo del alta (ME-03) con todas sus áreas.
+            ct = (rec.get("answers") or {}).get(self.ctr_f["empleados"]["centro_trabajo"])
+            if ct:
+                asignados = {ct: {"areas": [], "todas": True, "predeterminado": True, "escritura": True}}
+        if asignados and not any(x["predeterminado"] for x in asignados.values()):
+            asignados[next(iter(asignados))]["predeterminado"] = True
+        nombres = {c["nombre"] for c in catalogo}
+        catalogo += [{"id": "", "nombre": n, "ciudad": "", "areas": []} for n in asignados if n not in nombres]
+        centros = []
+        for c in catalogo:
+            x = asignados.get(c["nombre"])
+            todas = [a["nombre"] for a in c["areas"]]
+            centros.append({
+                "id": c["id"], "nombre": c["nombre"], "ciudad": c["ciudad"], "areas": c["areas"],
+                "asignado": bool(x), "predeterminado": bool(x and x["predeterminado"]),
+                "permiso": "Escritura" if not x or x["escritura"] else "Lectura",
+                "areas_asignadas": (todas if x["todas"] else [a for a in todas if a in x["areas"]]) if x else [],
+            })
+        return {"centros": centros, "editable": editable and bool(getattr(emp, "CONF_AREA_EMPLEADOS", None))}
+
+    def update_centros_empleado(self, empleado_id, centros):
+        """Guarda centros, predeterminado, permiso y áreas. Mínimo un centro; uno
+        predeterminado. Vetado: no se le asignan centros nuevos."""
+        rec = self._emp_editable(empleado_id)
+        emp = self.Employee
+        a = rec.get("answers") or {}
+        fe = self.ctr_f["empleados"]
+        lista = [c for c in (centros if isinstance(centros, list) else []) if isinstance(c, dict) and c.get("nombre")]
+        if not lista:
+            self._emp_error("El empleado debe tener al menos un centro de trabajo.")
+        errores = []
+        catalogo = {c["nombre"]: c for c in self._emp_catalogo_centros()}
+        for c in lista:
+            if c["nombre"] not in catalogo:
+                errores.append(f"El centro de trabajo {c['nombre']} no existe.")
+            if c.get("permiso") not in PERMISOS:
+                errores.append(f"Permiso no válido en {c['nombre']}: Lectura o Escritura.")
+        if sum(1 for c in lista if c.get("predeterminado")) != 1:
+            errores.append("Marca un centro de trabajo como predeterminado.")
+        conf = self._emp_conf_areas(rec)
+        cat_obj = self.Location.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID
+        if a.get(fe["vetado_fecha"]):
+            antes = set(centros_de_items(((conf or {}).get("answers") or {}).get(CONF_AREAS["areas"]), cat_obj))
+            if a.get(fe["centro_trabajo"]):
+                antes.add(a[fe["centro_trabajo"]])
+            nuevos = [c["nombre"] for c in lista if c["nombre"] not in antes]
+            if nuevos:
+                errores.append("Un empleado vetado no se asigna a centros de trabajo nuevos.")
+        if errores:
+            self._emp_error("\n".join(errores))
+        areas_de = {n: [x["nombre"] for x in c["areas"]] for n, c in catalogo.items()}
+        items = items_de_centros(lista, cat_obj, areas_de)
+        if conf:
+            answers = {**(conf.get("answers") or {}), CONF_AREAS["areas"]: items}
+            self._ctr_patch(emp.CONF_AREA_EMPLEADOS, str(conf["_id"]), answers, "update_centros_empleado")
+        else:
+            empleado = {CONF_AREAS["empleado_nombre"]: a.get(emp.employee_fields["worker_name"]) or ""}
+            if a.get(emp.employee_fields["rfc"]):
+                empleado[CONF_AREAS["empleado_rfc"]] = [a[emp.employee_fields["rfc"]]]
+            self._ctr_post(emp.CONF_AREA_EMPLEADOS, {emp.EMPLOYEE_OBJ_ID: empleado, CONF_AREAS["areas"]: items},
+                           "update_centros_empleado")
+        # El centro de trabajo del empleado (listas, ME-03) es el predeterminado.
+        pred = next(c for c in lista if c.get("predeterminado"))
+        if a.get(fe["centro_trabajo"]) != pred["nombre"]:
+            self._emp_guardar({**a, fe["centro_trabajo_id"]: catalogo[pred["nombre"]]["id"] or None,
+                               fe["centro_trabajo"]: pred["nombre"]}, empleado_id, "update_centros_empleado")
+        return self.get_centros_empleado(empleado_id)
+
+    # ------------------------------------------------------ detalle: nómina
+
+    def list_nomina_empleado(self, empleado_id, limit=25, offset=0):
+        """Sub-pestaña Nómina: XML CFDI de nómina cuyo receptor es el empleado (RFC o
+        CURP), entre sus documentos y los de su empresa. Más reciente primero."""
+        rec, _ = self._emp_get(empleado_id)
+        out = self.emp_out(rec)
+        if not self.DOCUMENTOS_FORM:
+            return {"items": [], "total": 0}
+        fd = self.ctr_f["documentos_de_cumplimiento"]
+        dueno = {"$or": [{f"answers.{fd['dueno_empleado_id']}": out["id"]}]}
+        if out.get("empresa"):
+            dueno["$or"].append({f"answers.{fd['dueno_empresa_id']}": out["empresa"]["id"],
+                                 f"answers.{fd['dueno_empleado_id']}": {"$in": [None, ""]}})
+        rfc, curp = (out.get("rfc") or "").upper(), (out.get("curp") or "").upper()
+        items = []
+        for d in self._ctr_find(self.DOCUMENTOS_FORM, dueno, sort=[("updated_at", -1)], limit=MAX_NOMINA_XML):
+            archivo = self._ctr_archivo((d.get("answers") or {}).get(fd["archivo"]))
+            if not archivo or not str(archivo.get("name") or archivo.get("file_url") or "").lower().endswith(".xml"):
+                continue
+            try:
+                r = requests.get(archivo["file_url"], timeout=10)
+                cfdi = leer_cfdi_nomina(r.content) if r.ok else None
+            except requests.RequestException:
+                cfdi = None
+            if not cfdi or not ((rfc and cfdi.get("rfc") == rfc) or (curp and cfdi.get("curp") == curp)):
+                continue
+            items.append({"documento_id": str(d["_id"]), "archivo": archivo,
+                          "periodo": {"inicio": cfdi.get("inicio"), "fin": cfdi.get("fin")},
+                          "fecha_pago": cfdi["fecha_pago"], "folio_fiscal": cfdi.get("uuid") or "",
+                          "neto": cfdi.get("total")})
+        items.sort(key=lambda x: x["fecha_pago"] or "", reverse=True)
+        ini = max(0, _int(offset))
+        fin = ini + max(1, min(_int(limit, 25), 200))
+        return {"items": items[ini:fin], "total": len(items)}
 
     # ------------------------------------------------ contratos (ME-05-B)
 
