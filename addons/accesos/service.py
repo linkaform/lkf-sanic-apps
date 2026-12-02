@@ -18198,6 +18198,40 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
             return True
         return False
 
+    @staticmethod
+    def normalizar_fecha(valor, campo=''):
+        """
+        Normaliza una fecha a 'YYYY-MM-DD' para un campo tipo fecha de LinkaForm.
+
+        LinkaForm rechaza el registro completo ("Este campo debe ser una
+        fecha") si un campo fecha trae otro formato, y la vigencia de licencia
+        a veces llega como la lee la IA (p. ej. "2034-2034"). Misma regla que
+        normalizarFecha del front (clave10/src/lib/utils.ts):
+          - 'YYYY-MM-DD' (lo que siga a la fecha se ignora) o 'D/M/YYYY' con
+            separador '/', '.' o '-'.
+          - La fecha debe existir (31/02 no sirve).
+        Si no sirve regresa '' y deja log: nunca rechaza el alta. No valida
+        que la fecha esté vencida; eso es solo aviso en el front.
+        """
+        v = str(valor or '').strip()
+        if not v:
+            return ''
+        iso = re.match(r'^(\d{4})-(\d{1,2})-(\d{1,2})', v)
+        dmy = None if iso else re.match(r'^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})$', v)
+        if iso:
+            y, m, d = iso.groups()
+        elif dmy:
+            d, m, y = dmy.groups()
+        else:
+            y = m = d = None
+        if y:
+            try:
+                return date(int(y), int(m), int(d)).isoformat()
+            except ValueError:
+                pass
+        print(f'===== log: fecha no valida en {campo or "campo fecha"}: {valor!r}; se guarda vacia')
+        return ''
+
     def update_information_transportista(self, data):
         f = self.pass_fields_transportista
         record_id  = data.get('record_id')
@@ -18215,7 +18249,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                 f['conductor_nombre']:           conductor.get('nombre', ''),
                 f['conductor_no_licencia']:      conductor.get('licencia', ''),
                 f['conductor_lugar_expedicion']: conductor.get('lugar_expedicion', ''),
-                f['conductor_vigencia']:         conductor.get('vigencia', ''),
+                f['conductor_vigencia']:         self.normalizar_fecha(conductor.get('vigencia'), 'conductor_vigencia'),
                 f['conductor_rfc']:              conductor.get('rfc', ''),
                 f['conductor_foto_licencia']:    [{'file_name': foto.get('file_name', ''), 'file_url': foto['file_url']}] if foto.get('file_url') else [],
             })
@@ -18226,7 +18260,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                 f['ayudante_nombre']:            ayudante.get('nombre', ''),
                 f['ayudante_no_licencia']:       ayudante.get('licencia', ''),
                 f['ayudante_lugar_expedicion']:  ayudante.get('lugar_expedicion', ''),
-                f['ayudante_vigencia']:          ayudante.get('vigencia', ''),
+                f['ayudante_vigencia']:          self.normalizar_fecha(ayudante.get('vigencia'), 'ayudante_vigencia'),
                 f['ayudante_foto_licencia']:     [{'file_name': foto.get('file_name', ''), 'file_url': foto['file_url']}] if foto.get('file_url') else [],
             })
 
@@ -19408,7 +19442,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
             f['telefono_conductor']:    conductor.get('celular') or '',
             f['ayudante']:              conductor.get('acompanante', ''),
             f['num_licencia']:          conductor.get('no_licencia', ''),
-            f['vigencia_licencia']:     conductor.get('vigencia_licencia', ''),
+            f['vigencia_licencia']:     self.normalizar_fecha(conductor.get('vigencia_licencia'), 'vigencia_licencia'),
             f['rfc_conductor']:         conductor.get('rfc', ''),
             f['firma_conductor']:       firma,
             f['proveedor_cliente']:     embarque.get('proveedor_cliente', ''),
