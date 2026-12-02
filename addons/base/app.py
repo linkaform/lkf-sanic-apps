@@ -3098,10 +3098,69 @@ class UsersAdmin(Base):
             self._fail('El usuario se actualizó en LinkaForm pero no se pudo guardar el registro: '
                        + self._detail(res), 500)
         updated = list(values.keys())
+        result = {'updated': updated}
+        if 'name' in values:
+            old_name = self._one(answers.get(f['name']))
+            warnings = self._propagate_user_name(user_id, old_name, values['name'])
+            if warnings:
+                result['warnings'] = warnings
         if roles is not None:
             self._save_user_roles(user_id, roles)
             updated.append('roles')
-        return {'updated': updated}
+        return result
+
+    def _propagate_user_name(self, user_id, old_name, new_name):
+        """ Lleva el nombre nuevo a las copias que LinkaForm no actualiza solo:
+        - Empleados ligados: la copia del catálogo Usuarios (de ahí lee el reporte
+          de asistencias) y el nombre del empleado, este último solo si era igual
+          al nombre viejo del usuario (si ya era otro, el empleado es otra persona).
+        - Config. Áreas y Empleados: la copia del catálogo empleados, solo si el
+          nombre del empleado cambió.
+        Se manda el registro completo (patch_record): el patch no mezcla campos.
+        El usuario ya quedó guardado, así que un error aquí se regresa como aviso. """
+        norm = lambda s: ' '.join(str(s or '').split()).lower()
+        e, u, c = self.employee_fields, self.user_fields, self.CONF_EMPLOYEE_FIELDS
+        warnings = []
+
+        def save(form_id, record, answers, label):
+            try:
+                metadata = self.lkf_api.get_metadata(form_id=form_id)
+                metadata['answers'] = answers
+                res = self.lkf_api.patch_record(metadata, str(record['_id']))
+                if not isinstance(res, dict) or res.get('status_code') not in self.OK_CODES:
+                    warnings.append(f"{label} {record.get('folio', '')}: {self._detail(res)}")
+            except Exception as err:
+                warnings.append(f"{label} {record.get('folio', '')}: {err}")
+
+        renamed_employee = False
+        for emp in self._linked_employees(user_id):
+            record = self.cr.find_one({'_id': ObjectId(emp['id'])}, {'answers': 1, 'folio': 1})
+            if not record:
+                continue
+            answers = dict(record.get('answers') or {})
+            changed = False
+            user_block = answers.get(self.USUARIOS_OBJ_ID)
+            if isinstance(user_block, dict) and user_block.get(u['name']) != new_name:
+                answers[self.USUARIOS_OBJ_ID] = {**user_block, u['name']: new_name}
+                changed = True
+            if old_name and norm(emp['name']) == norm(old_name) and emp['name'] != new_name:
+                answers[e['name']] = new_name
+                changed = renamed_employee = True
+            if changed:
+                save(self.empleados_form, record, answers, 'Empleado')
+
+        emp_obj = (self.lkm.catalog_id('empleados') or {}).get('obj_id')
+        if renamed_employee and emp_obj and self.conf_areas_form:
+            match = {'form_id': self.conf_areas_form, 'deleted_at': {'$exists': False},
+                     f"answers.{emp_obj}.{c['user_id']}": int(user_id)}
+            for record in self.cr.find(match, {'answers': 1, 'folio': 1}):
+                answers = dict(record.get('answers') or {})
+                block = answers.get(emp_obj)
+                if not isinstance(block, dict) or norm(block.get(c['name'])) != norm(old_name):
+                    continue
+                answers[emp_obj] = {**block, c['name']: new_name}
+                save(self.conf_areas_form, record, answers, 'Config. áreas')
+        return warnings
 
     # ---- Roles del usuario (2611-1649) ----
     # Viven en el grupo "Roles" de Configuración de Áreas y Empleados (los mismos
