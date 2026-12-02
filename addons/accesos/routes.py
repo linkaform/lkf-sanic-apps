@@ -1773,6 +1773,29 @@ async def post_create_incidencia_by_rondin(request: Request):
     response = service.create_incidencia_by_rondin(payload.get("rondin_data", {}))
     return json({"data": response}, status=200)
 
+@accesos_bp.post("/crear_incidencia_desde_rondin")
+async def post_crear_incidencia_desde_rondin(request: Request):
+    payload = _ocr_payload(request)
+    response = service.crear_incidencia_desde_rondin(
+        record_id=payload.get("record_id", ""),
+        index=payload.get("index", -1),
+        fecha=payload.get("fecha"),
+        comentario=payload.get("comentario"),
+    )
+    return json({"data": response}, status=200)
+
+@accesos_bp.post("/get_incidence_by_id")
+async def post_get_incidence_by_id(request: Request):
+    payload = _ocr_payload(request)
+    response = service.get_incidence_by_id(record_id=payload.get("record_id", ""))
+    return json({"data": response}, status=200)
+
+@accesos_bp.post("/get_inspeccion")
+async def post_get_inspeccion(request: Request):
+    payload = _ocr_payload(request)
+    response = service.get_inspeccion(record_id=payload.get("record_id", ""), rondin_id=payload.get("rondin_id"))
+    return json({"data": response}, status=200)
+
 @accesos_bp.post("/delete_rondin")
 async def post_delete_rondin(request: Request):
     payload = _ocr_payload(request)
@@ -1831,6 +1854,7 @@ async def get_get_bitacora(request: Request):
         locations=_lista(p.get("locations")),
         facets=p.get("facets", []) or [],
         paginated=_bool_param(p.get("paginated"), default=False),
+        record_id=p.get("record_id") or None,
     )
     return json({"data": response}, status=200)
 

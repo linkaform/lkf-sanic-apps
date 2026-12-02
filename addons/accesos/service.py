@@ -2588,6 +2588,196 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
             status = {'status_code': 400, 'type': 'error', 'msg': response, 'data': {}}
         return status
 
+    def record_detail_url(self, record_id):
+        """ Liga al detalle de un registro en LinkaForm. """
+        return f"{self.settings.config.get('WEB_PROTOCOL','https')}://{self.settings.config.get('WEB_HOST','app.linkaform.com')}/#/records/detail/{record_id}"
+
+    def origen_rondin_label(self, nombre_recorrido='', folio=''):
+        """
+        Texto del campo Origen de una incidencia generada en un rondin:
+        "Rondín: <nombre del recorrido> | <folio del rondin>". El front reconoce el
+        prefijo "Rondín" para abrir el panel del rondin con url_registro_padre.
+        """
+        partes = [p for p in (nombre_recorrido, folio) if p]
+        return f"Rondín: {' | '.join(partes)}" if partes else 'Rondín'
+
+    def crear_incidencia_desde_rondin(self, record_id, index, fecha=None, comentario=None):
+        """
+        Crea en Bitacora de Incidencias el registro de una incidencia que quedo solo en el
+        rondin (recorrido con "Crear incidencias en automatico" apagado) y la vincula:
+        guarda la url del registro creado en el renglon de la incidencia del rondin.
+        Es idempotente: si el renglon ya tiene url no crea otro registro.
+        Args:
+            record_id (str): _id del registro de Bitacora de Rondines
+            index (int): posicion de la incidencia en el grupo de incidencias del rondin
+            fecha (str): fecha_hora de la incidencia, opcional. Junto con comentario sirve para
+                re-ubicar la fila si el sync del rondin movio las posiciones (agrega las nuevas al inicio).
+            comentario (str): comentario de la incidencia, opcional.
+        Returns:
+            dict: status_code, type, msg y data={'url': <url del registro de incidencia>}
+        """
+        # Vacios = el cliente no los mando: se usa solo el index
+        fecha = fecha or None
+        comentario = comentario or None
+        try:
+            index = int(index)
+            rondin = self.cr.find_one(
+                {'_id': ObjectId(record_id), 'form_id': self.BITACORA_RONDINES, 'deleted_at': {'$exists': False}},
+                {'answers': 1, 'folio': 1}
+            )
+        except Exception as e:
+            return {'status_code': 400, 'type': 'error', 'msg': f'Parametros invalidos: {e}', 'data': {}}
+        if not rondin:
+            return {'status_code': 404, 'type': 'error', 'msg': 'Rondin no encontrado', 'data': {}}
+
+        answers_rondin = rondin.get('answers', {})
+        grupo = self.f['bitacora_rondin_incidencias']
+        rows = answers_rondin.get(grupo) or []
+        f_fecha = self.f['fecha_hora_incidente_bitacora']
+        f_coment = self.f['comentario_incidente_bitacora']
+
+        def _coincide(r):
+            return (self.unlist(r.get(f_fecha, '')) == (fecha or '')
+                    and self.unlist(r.get(f_coment, '')) == (comentario or ''))
+
+        if fecha is not None and not (0 <= index < len(rows) and _coincide(rows[index])):
+            index = next((i for i, r in enumerate(rows) if _coincide(r)), -1)
+        if index < 0 or index >= len(rows):
+            return {'status_code': 404, 'type': 'error', 'msg': 'Incidencia no encontrada en el rondin', 'data': {}}
+        row = rows[index]
+
+        url_actual = self.unlist(row.get(self.f['url_incidencia_bitacora'], ''))
+        if url_actual:
+            return {'status_code': 200, 'type': 'success', 'msg': 'La incidencia ya estaba vinculada', 'data': {'url': url_actual}}
+
+        catalogo = row.get(self.LISTA_INCIDENCIAS_CAT_OBJ_ID, {}) or {}
+        area = self.unlist((row.get(self.Location.AREAS_DE_LAS_UBICACIONES_SALIDA_OBJ_ID, {}) or {}).get(self.f['nombre_area_salida'], ''))
+        ubicacion = self.unlist((answers_rondin.get(self.CONFIGURACION_RECORRIDOS_OBJ_ID, {}) or {}).get(self.Location.f['location'], ''))
+        answers = {
+            self.incidence_fields['incidencia_catalog']: {
+                self.incidence_fields['categoria']: self.unlist(catalogo.get(self.f['categoria'], '')),
+                self.incidence_fields['sub_categoria']: self.unlist(catalogo.get(self.f['sub_categoria'], '')),
+                self.incidence_fields['incidencia']: self.unlist(catalogo.get(self.f['incidencia'], '')) or self.unlist(row.get(self.f['incidente_open'], '')),
+            },
+            # Ubicacion y area son el mismo catalogo; sin ubicacion el registro no sale en el
+            # listado de incidencias (filtra por ubicacion).
+            self.incidence_fields['area_incidencia_catalog']: {
+                self.incidence_fields['ubicacion_incidencia']: ubicacion,
+                self.incidence_fields['area_incidencia']: area,
+            },
+            self.incidence_fields['estatus']: 'abierto',
+            # Traceback al rondin que la origino: "Rondín: <recorrido> | <folio>" + liga al registro
+            self.incidence_fields['origen_incidencia']: self.origen_rondin_label(
+                self.unlist((answers_rondin.get(self.CONFIGURACION_RECORRIDOS_OBJ_ID, {}) or {}).get(self.mf['nombre_del_recorrido'], '')),
+                rondin.get('folio', '')),
+            self.incidence_fields['url_registro_padre']: self.record_detail_url(record_id),
+            self.incidence_fields['prioridad_incidencia']: 'leve',
+            self.incidence_fields['notificacion_incidencia']: 'no',
+            self.incidence_fields['fecha_hora_incidencia']: self.unlist(row.get(self.f['fecha_hora_incidente_bitacora'], '')),
+            self.incidence_fields['comentario_incidencia']: self.unlist(row.get(self.f['comentario_incidente_bitacora'], '')),
+            self.incidence_fields['evidencia_incidencia']: [i for i in (row.get(self.f['incidente_evidencia']) or []) if i.get('file_url')],
+            self.incidence_fields['documento_incidencia']: [i for i in (row.get(self.f['incidente_documento']) or []) if i.get('file_url')],
+        }
+        res = self.create_incidence_record(answers)
+        incidencia_id = (res.get('json') or {}).get('id') or (res.get('json') or {}).get('_id')
+        if res.get('status_code') not in (200, 201, 202) or not incidencia_id:
+            return {'status_code': 400, 'type': 'error', 'msg': res, 'data': {}}
+
+        url = self.record_detail_url(incidencia_id)
+        self.cr.update_one(
+            {'_id': ObjectId(record_id), 'form_id': self.BITACORA_RONDINES},
+            {'$set': {f"answers.{grupo}.{index}.{self.f['url_incidencia_bitacora']}": url}}
+        )
+        return {'status_code': 200, 'type': 'success', 'msg': 'Incidencia creada y vinculada', 'data': {'url': url, 'index': index}}
+
+    def _inspeccion_schema_from_couch(self, record_id, rondin_id):
+        """
+        Respaldo cuando la API de formas no regresa el esquema: el check de area guardado en
+        CouchDB del usuario asignado trae la inspeccion con pregunta/field_id/opciones.
+        """
+        try:
+            rondin = self.cr.find_one({'_id': ObjectId(rondin_id), 'form_id': self.BITACORA_RONDINES},
+                                      {'answers': 1}) or {}
+            usuarios = (rondin.get('answers') or {}).get(self.USUARIOS_OBJ_ID, {}) or {}
+            user_id = self.unlist(usuarios.get(self.f['new_user_id'], ''))
+            if not user_id:
+                return []
+            couch_db = self.get_couch_user_db(f"clave_{user_id}")
+            for doc in couch_db.find({'selector': {'type': 'check_area', 'record.inspeccion_record_id': str(record_id)}, 'limit': 1}):
+                return [{
+                    'pregunta': q.get('pregunta', ''), 'field_id': q.get('field_id', ''),
+                    'tipo': q.get('tipo', ''), 'opciones': q.get('opciones', []),
+                } for q in (doc.get('record', {}).get('inspeccion') or [])]
+        except Exception as e:
+            print(f'===== log: no se pudo leer el esquema de la inspeccion en couch: {e}')
+        return []
+
+    def get_inspeccion(self, record_id, rondin_id=None):
+        """
+        Regresa las respuestas de un registro de inspeccion (checklist de un check de area):
+        preguntas con su respuesta, comentarios y fotos.
+        Args:
+            record_id (str): _id del registro de inspeccion (el de url_inspeccion del check)
+        Returns:
+            dict: {'form_id', 'url', 'items': [{pregunta, tipo, respuesta, comentarios, fotos}]}
+        """
+        try:
+            doc = self.cr.find_one({'_id': ObjectId(record_id), 'deleted_at': {'$exists': False}},
+                                   {'form_id': 1, 'answers': 1, 'comments': 1, 'media': 1})
+        except Exception as e:
+            return {'status_code': 400, 'type': 'error', 'msg': f'Parametros invalidos: {e}', 'data': {}}
+        if not doc:
+            return {'status_code': 404, 'type': 'error', 'msg': 'Inspeccion no encontrada', 'data': {}}
+
+        answers = doc.get('answers') or {}
+        comments = doc.get('comments') or {}
+        media = doc.get('media') or {}
+        norm = lambda x: str(x).strip().lower().replace(' ', '_')
+
+        def _entries(src, field_id):
+            v = src.get(field_id) or []
+            return v if isinstance(v, list) else [v]
+
+        def _label(valor, opciones):
+            for opt in opciones or []:
+                if norm(opt) == norm(valor):
+                    return opt
+            return valor
+
+        items = []
+        schema = []
+        try:
+            schema = self.get_form_question_schema(doc.get('form_id'))
+        except Exception as e:
+            print(f'===== log: get_form_question_schema fallo: {e}')
+        if not schema and rondin_id:
+            schema = self._inspeccion_schema_from_couch(record_id, rondin_id)
+        for q in schema:
+            fid = q.get('field_id')
+            valor = answers.get(fid)
+            if isinstance(valor, list):
+                respuesta = [_label(v, q.get('opciones')) for v in valor]
+            elif valor in (None, ''):
+                respuesta = ''
+            else:
+                respuesta = _label(valor, q.get('opciones'))
+            textos = [c.get('data') for c in _entries(comments, fid) if isinstance(c, dict) and c.get('data')]
+            fotos = []
+            for m in _entries(media, fid):
+                data = m.get('data') if isinstance(m, dict) else None
+                for f in (data if isinstance(data, list) else [data]):
+                    if isinstance(f, dict) and f.get('file_url'):
+                        fotos.append({'file_name': f.get('file_name', ''), 'file_url': f['file_url']})
+            items.append({
+                'pregunta': q.get('pregunta', ''),
+                'tipo': q.get('tipo', ''),
+                'respuesta': respuesta,
+                'comentarios': textos,
+                'fotos': fotos,
+            })
+        url = f"{self.settings.config.get('WEB_PROTOCOL','https')}://{self.settings.config.get('WEB_HOST','app.linkaform.com')}/#/records/detail/{record_id}"
+        return {'status_code': 200, 'type': 'success', 'msg': '', 'data': {'form_id': doc.get('form_id'), 'url': url, 'items': items}}
+
     def delete_rondin(self, folio: str):
         """Elimina un rondin por su folio.
         Args:
@@ -2678,6 +2868,43 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
         res = self.net.patch_forms_answers(metadata)
         return res
 
+    def refresh_areas_geolocation(self, areas, ubicacion):
+        """Pone en cada area del recorrido la geolocalizacion que tiene hoy su
+        registro en Areas de las Ubicaciones (campo Geolocalizacion de Area).
+
+        El recorrido guarda una copia de nombre/foto/geo de cada area al
+        armarse; si despues se corrige la geolocalizacion del area, la copia
+        queda vieja y el mapa mostraba el punto anterior. Si el area ya no
+        existe o no tiene coordenadas se conserva la copia del recorrido.
+        """
+        names = [a.get('rondin_area') for a in areas if a.get('rondin_area')]
+        if not names:
+            return areas
+        try:
+            current = self.get_areas_details(names)
+        except Exception as e:
+            print(f"refresh_areas_geolocation: no se pudieron leer las areas: {e}")
+            return areas
+        by_tag, by_name = {}, {}
+        for r in current:
+            if ubicacion and r.get('ubicacion') and r.get('ubicacion') != ubicacion:
+                continue
+            lat, lng = r.get('latitude'), r.get('longitude')
+            if not lat or not lng:
+                continue
+            geo = {'latitude': lat, 'longitude': lng}
+            tag = self.unlist(r.get('tag_id') or '')
+            if tag:
+                by_tag[str(tag)] = geo
+            by_name[r.get('area', '')] = geo
+        for a in areas:
+            tags = a.get('area_tag_id') or a.get('tag_id_area_ubicacion') or []
+            tag = str(tags[0]) if tags else ''
+            geo = by_tag.get(tag) or by_name.get(a.get('rondin_area', ''))
+            if geo:
+                a['geolocalizacion_area_ubicacion'] = [geo]
+        return areas
+
     def format_rondin_by_id(self, data):
         fotos_de_areas = []
         puntos_de_control = []
@@ -2694,6 +2921,8 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                 item.setdefault('rondin_area', item.pop('incidente_area'))
             if 'tag_id_area_ubicacion' in item:
                 item.setdefault('area_tag_id', item.pop('tag_id_area_ubicacion'))
+
+        self.refresh_areas_geolocation(data.get('areas', []), data.get('ubicacion', ''))
 
         for item in data.get('areas', []):
             foto_area_data = item.get('foto_area', [])
@@ -3023,6 +3252,13 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
 
         return format_data
 
+    def area_de_incidencia(self, incidencia):
+        """Nombre del area de una incidencia de la bitacora. 'area_salida',
+        'nombre_area_salida' y 'area' son alias del mismo field id (colision de
+        self.f/self.mf), segun el merge cae con cualquiera de las tres llaves."""
+        nombre = incidencia.get('area_salida') or incidencia.get('nombre_area_salida') or incidencia.get('area') or ''
+        return self.unlist(nombre) or ''
+
     def format_check_by_id(self, data: dict, record_id: str, timezone=None, checks_cache=None):
         """
         Formatea los detalles de un check por su ID de registro.
@@ -3032,11 +3268,10 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
             dict: Un diccionario con los detalles formateados del check.
         """
         timezone = timezone or getattr(self, 'timezone', None)  # JWT de la peticion si no se indica
-        area_rondin = data.get('rondin_area') or data.get('incidente_area', '')  # alias del mismo field id segun el merge de self.f
+        area_rondin = self.unlist(data.get('rondin_area') or data.get('incidente_area', ''))  # alias del mismo field id segun el merge de self.f
         incidencias_area = []
         for incidencia in data.get('incidencias', []):
-            nombre_area_incidencia = incidencia.get('nombre_area_salida', '')
-            if nombre_area_incidencia != area_rondin:
+            if self.area_de_incidencia(incidencia) != area_rondin:
                 continue
             incidencia_formateada = {
                 "fecha_hora_incidente": incidencia.get('fecha_hora_incidente_bitacora', ''),
@@ -3060,6 +3295,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
             'ubicacion': data.get('ubicacion', ''),
             'tiempo_traslado': data.get('duracion_traslado_area', ''),
             'comentarios': data.get('comentario_area_rondin', ''),
+            'url_inspeccion': self.unlist(data.get('url_inspeccion_area_rondin') or ''),
             'incidencias': incidencias_area,
         }
         return format_data
@@ -3213,6 +3449,43 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                 item.setdefault('area_tag_id', item.pop('tag_id_area_ubicacion'))
         return item
 
+    def check_geolocation(self, check_url, checks_data):
+        """Geolocalizacion con la que se hizo el check (metadata del registro del
+        check, tomada del dispositivo), no la del catalogo del area.
+        Devuelve {"latitude", "longitude"} o None si el check no la guardo."""
+        check_id = str(check_url or "").rstrip("/").split("/")[-1]
+        if not check_id:
+            return None
+        for check in checks_data or []:
+            if str(check.get("_id", "")) != check_id:
+                continue
+            geo = check.get("geolocation")
+            if isinstance(geo, dict):
+                geo = geo.get("coordinates") or [geo.get("lat"), geo.get("lng") or geo.get("long")]
+            if not isinstance(geo, (list, tuple)) or len(geo) < 2:
+                return None
+            try:
+                a, b = float(geo[0]), float(geo[1])
+            except (TypeError, ValueError):
+                return None
+            if abs(a) > 90:  # viene como [lng, lat]
+                a, b = b, a
+            if a == 0 and b == 0:
+                return None
+            return {"latitude": a, "longitude": b}
+        return None
+
+    def check_comentario(self, check_url, checks_data):
+        """Comentario capturado en el registro del check; respaldo cuando el area del
+        rondin no lo trae copiado."""
+        check_id = str(check_url or "").rstrip("/").split("/")[-1]
+        if not check_id:
+            return ""
+        for check in checks_data or []:
+            if str(check.get("_id", "")) == check_id:
+                return self.unlist(check.get("comentario_check_area", "")) or ""
+        return ""
+
     def format_bitacora_record(self, record, area_details=False, checks_cache=None):
             areas = record.get("areas", [])
             if not isinstance(areas, list):
@@ -3236,6 +3509,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                 }
                 record_id = str(area.get("url_registro_rondin", ""))
                 detalle = self.format_check_by_id(area_con_contexto, record_id, checks_cache=checks_cache)
+                check_geo = self.check_geolocation(record_id, record.get("checks_data", []))
                 if area_details:
                     detalle = self.get_area_images([detalle], location=record.get("ubicacion", ""))
                     detalle = detalle[0] if detalle else detalle
@@ -3243,6 +3517,8 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                     "area": area.get("rondin_area", ""),
                     "foto_default_area": self.unlist(areas_default_images.get(area.get('rondin_area', ''))),
                     "detalle": detalle,
+                    "geolocation_check": check_geo,
+                    "comentario_check": self.check_comentario(record_id, record.get("checks_data", [])),
                 })
 
             incidencias = record.get("incidencias", [])
@@ -3261,6 +3537,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                     "comentarios": inc.get("comentario_incidente_bitacora", ""),
                     "evidencias": inc.get("incidente_evidencia", []),
                     "documentos": inc.get("incidente_documento", []),
+                    "url_incidencia_bitacora": self.unlist(inc.get("url_incidencia_bitacora", "")),
                 })
 
             recorrido_config = record.get("recorrido_config", [])
@@ -3303,6 +3580,8 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                 new_item['comentarios_check'] = check.get('comentario_check_area', '')
                 new_item['incidencias_check'] = check.get('grupo_incidencias_check', '')
                 format_checks_data.append(new_item)
+            # Cronologico: los checks llegan en el orden en que se sincronizaron, no en el que se hicieron
+            format_checks_data.sort(key=lambda c: c.get('fecha_check') or 'zzzz')
 
             return {
                 "id": str(record.get("_id", "")),
@@ -3748,8 +4027,12 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
             format_response = self.format_rondin_checks(response, record_id)
         return format_response
 
-    def get_bitacora(self, date_from=None, date_to=None, area_details=False, limit: int = 15, offset: int = 0, ubicacion: str = "", nombre_rondin: str = "",locations=[], facets=[], paginated=False):
+    def get_bitacora(self, date_from=None, date_to=None, area_details=False, limit: int = 15, offset: int = 0, ubicacion: str = "", nombre_rondin: str = "",locations=[], facets=[], paginated=False, record_id=None):
         match_filters = self.rondines_bitacora_base_match(date_from, date_to, ubicacion, nombre_rondin, locations)
+        if record_id and ObjectId.is_valid(str(record_id)):
+            # Un solo rondin (p. ej. abrir su panel desde la incidencia que origino): sin filtro de fechas
+            match_filters.pop('created_at', None)
+            match_filters['_id'] = ObjectId(record_id)
         facet_conditions = self.build_facets_match(self.rondines_bitacora_search_fields(), facets)
         if facet_conditions:
             match_filters["$and"] = facet_conditions
@@ -3854,6 +4137,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                     {"$project": {
                         "_id": 1,
                         "answers": 1,
+                        "geolocation": 1,
                     }}
                 ],
                 "as": "checks_data"
@@ -4258,7 +4542,12 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
         }
         if inspeccion_id is not None:
             # campo "ID de la forma" dentro de cada fila del catalogo (acepta int o str)
-            match[f"answers.{self.rondin_keys['grupo_id']}"] = {"$in": [inspeccion_id, str(inspeccion_id)]}
+            # El id se guarda como numero pero el front lo manda como texto:
+            # se prueban ambas formas.
+            candidatos = [inspeccion_id, str(inspeccion_id)]
+            if str(inspeccion_id).strip().isdigit():
+                candidatos.append(int(str(inspeccion_id).strip()))
+            match[f"answers.{self.rondin_keys['grupo_id']}"] = {"$in": candidatos}
         query = [
             {"$match": match},
             {"$project": {
@@ -5177,8 +5466,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
         # Verificar si hay incidencias para esta área
         tiene_incidencias = False
         for incidencia in incidencias:
-            nombre_area_incidencia = incidencia.get('nombre_area_salida', '')
-            if nombre_area_incidencia == area_nombre:
+            if self.area_de_incidencia(incidencia) == area_nombre:
                 tiene_incidencias = True
                 break
 
@@ -5310,9 +5598,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
 
             # Verificar incidencias para esta área
             for incidencia in incidencias:
-                nombre_area_incidencia = incidencia.get('nombre_area_salida', '')
-
-                if nombre_area_incidencia == nombre_area:
+                if self.area_de_incidencia(incidencia) == nombre_area:
                     return "incidencias"
 
             # Verificar si el área fue visitada
@@ -5394,6 +5680,14 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
         return response
 
     def update_inspeccion(self, folio, rondin_data: dict = {}):
+        """Asigna una forma de inspeccion (y su prompt) a areas del recorrido.
+
+        rondin_data:
+          inspeccion_id: id de la forma (debe existir en catalogo_inspecciones).
+          areas: nombres de las areas destino; vacio o ["todas"] = todas.
+          prompt_inspeccion: observacion para el agente de IA.
+        `folio` es el record_id del recorrido (get_rondin_by_id lo resuelve).
+        """
         answers = {}
         existing_record = self.get_rondin_by_id(folio)
         folio = existing_record.get("folio", "")
@@ -5401,7 +5695,15 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
         if existing_areas and isinstance(existing_areas[0], list):
             existing_areas = existing_areas[0]
 
-        inspeccion = rondin_data.get('inspeccion', '')
+        inspeccion_id = str(rondin_data.get('inspeccion_id') or '').strip()
+        inspeccion = rondin_data.get('inspeccion', '')  # compat: nombre de la forma
+        if inspeccion_id:
+            # El catalogo guarda nombre + id de la forma: se resuelve el nombre
+            # por id (y se valida que sea una inspeccion del catalogo).
+            encontrada = self.catalogo_inspecciones(inspeccion_id=inspeccion_id)
+            if not encontrada:
+                raise self.LKFException({'msg': f'La inspeccion {inspeccion_id} no existe en el catalogo', 'status_code': 400})
+            inspeccion = self.unlist(encontrada[0].get('nombre', '')) or inspeccion
         prompt_inspeccion = rondin_data.get('prompt_inspeccion', '')
         areas_targets = rondin_data.get('areas', [])
 
@@ -5413,6 +5715,12 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                 areas_targets == ["todas"] or
                 area_nombre in areas_targets
             )
+            # get_rondin_by_id regresa el catalogo de formas ya aplanado
+            # (form_name / form_id), no anidado bajo su obj_id.
+            forma_actual = area_item.get('form_name', '')
+            form_id_actual = area_item.get('form_id') or ['129870']
+            prompt_actual = area_item.get(self.rondin_keys['prompt_inspeccion'], area_item.get('prompt_inspeccion', ''))
+            aplica_forma = should_update and bool(inspeccion)
             area_dict = {
                 self.Location.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID: {
                     self.Location.f['area']: area_nombre,
@@ -5421,10 +5729,10 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                     self.f['geolocalizacion_area_ubicacion']: area_item.get('geolocalizacion_area_ubicacion', []),
                 },
                 self.CATALOGO_FORMAS_OBJ_ID: {
-                    self.mf['nombre_forma']: inspeccion if should_update else area_item.get(self.CATALOGO_FORMAS_OBJ_ID, {}).get(self.mf['nombre_forma'], ''),
-                    self.rondin_keys['grupo_id']: area_item.get(self.CATALOGO_FORMAS_OBJ_ID, {}).get(self.rondin_keys['grupo_id'], ['129870'])
+                    self.mf['nombre_forma']: inspeccion if aplica_forma else forma_actual,
+                    self.rondin_keys['grupo_id']: [inspeccion_id] if (aplica_forma and inspeccion_id) else form_id_actual,
                 },
-                self.rondin_keys['prompt_inspeccion']: prompt_inspeccion if should_update else area_item.get(self.rondin_keys['prompt_inspeccion'], '')
+                self.rondin_keys['prompt_inspeccion']: prompt_inspeccion if should_update else prompt_actual,
             }
             updated_areas.append(area_dict)
 
@@ -12839,13 +13147,27 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
         base_match = self.incidencias_base_match(location, area, dateFrom=dateFrom, dateTo=dateTo, filterDate=filterDate, status=status)
         return self.count_facet_candidates(base_match, self.incidencias_search_fields(), facets, candidates)
 
-    def get_list_incidences(self, location, area, prioridades=[], dateFrom="", dateTo="", filterDate="", folio=None, status=None, limit=None, skip=0, facets=[]):
+    def get_incidence_by_id(self, record_id):
+        """Una incidencia (mismo formato que get_list_incidences) por su _id, sin filtros de ubicacion."""
+        try:
+            ObjectId(record_id)
+        except Exception as e:
+            return {'status_code': 400, 'type': 'error', 'msg': f'Parametros invalidos: {e}', 'data': {}}
+        rows = self.get_list_incidences([], '', record_id=record_id)
+        if not rows:
+            return {'status_code': 404, 'type': 'error', 'msg': 'Incidencia no encontrada', 'data': {}}
+        return {'status_code': 200, 'type': 'success', 'msg': '', 'data': rows[0]}
+
+    def get_list_incidences(self, location, area, prioridades=[], dateFrom="", dateTo="", filterDate="", folio=None, status=None, limit=None, skip=0, facets=[], record_id=None):
         match_query = self.incidencias_base_match(location, area, prioridades, dateFrom, dateTo, filterDate, folio, status)
+        if record_id:
+            match_query['_id'] = ObjectId(record_id)
         facet_conditions = self.build_facets_match(self.incidencias_search_fields(), facets)
         if facet_conditions:
             match_query["$and"] = facet_conditions
         project = {
                 'folio': '$folio',
+                'created_at': '$created_at',
                 'reporta_incidencia': f"$answers.{self.incidence_fields['reporta_incidencia_catalog']}.{self.incidence_fields['reporta_incidencia']}",
                 'fecha_hora_incidencia':f"$answers.{self.incidence_fields['fecha_hora_incidencia']}",
                 'ubicacion_incidencia': f"$answers.{self.incidence_fields['ubicacion_incidencia_catalog']}.{self.incidence_fields['ubicacion_incidencia']}",
@@ -12859,6 +13181,8 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                 'evidencia_incidencia':f"$answers.{self.incidence_fields['evidencia_incidencia']}",
                 'documento_incidencia':f"$answers.{self.incidence_fields['documento_incidencia']}",
                 'prioridad_incidencia':f"$answers.{self.incidence_fields['prioridad_incidencia']}",
+                'origen_incidencia':f"$answers.{self.incidence_fields['origen_incidencia']}",
+                'url_registro_padre':f"$answers.{self.incidence_fields['url_registro_padre']}",
                 'notificacion_incidencia':f"$answers.{self.incidence_fields['notificacion_incidencia']}",
                 'total_deposito_incidencia':f"$answers.{self.incidence_fields['total_deposito_incidencia']}",
                 'datos_deposito_incidencia':f"$answers.{self.incidence_fields['datos_deposito_incidencia']}",
@@ -12919,7 +13243,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
             return r
 
         if limit is not None:
-            page = self.facet_list_page(match_query, project, {'folio': -1}, limit, skip)
+            page = self.facet_list_page(match_query, project, {'created_at': -1}, limit, skip)
             page['records'] = [format_incidencia(r) for r in self.format_cr(page['records'])]
             return page
 
@@ -12927,7 +13251,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
         query = [
             {'$match': match_query },
             {'$project': project},
-            {'$sort':{'folio':-1}}
+            {'$sort':{'created_at':-1}}
         ]
         result = self.format_cr_result(self.cr.aggregate(query))
         return [format_incidencia(r) for r in self.format_cr(result)]
@@ -20215,6 +20539,13 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
         for item in data:
             area_name = item.get(self.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID, {}).get(self.f['nombre_area'])
             for _, value in item.items():
+                if not isinstance(value, dict):
+                    continue
+                # Sin nombre de forma (area sin inspeccion) el catalogo puede traer un form_id
+                # por defecto residual; no debe generar preguntas.
+                nombre_forma_key = self.mf.get('nombre_forma')
+                if nombre_forma_key and self.f['form_id'] in value and not self.unlist(value.get(nombre_forma_key)):
+                    continue
                 form_id = self.unlist(value.get(self.f['form_id']))
                 if form_id:
                     result['areas'][area_name] = form_id
@@ -20563,6 +20894,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                 self.f['foto_evidencia_area_rondin']: area.get('foto_evidencia_area_rondin', []),
                 self.f['comentario_area_rondin']: area.get('comentario_area_rondin', ''),
                 self.f['url_registro_rondin']: area.get('url_registro_rondin', ''),
+                self.f['url_inspeccion_area_rondin']: area.get('url_inspeccion_area_rondin', ''),
                 self.f['duracion_traslado_area']: area.get('duracion_traslado_area', ''),
             })
 
@@ -20668,7 +21000,8 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                 'comentario_incidente_bitacora':  incidencia.get('comentario', ''),
                 'incidente_accion':               incidencia.get('accion', ''),
                 'incidente_evidencia':            incidencia.get('evidencia', []),
-                'incidente_documento':            incidencia.get('documento', []),
+                # audios/videos/etc. (no imagen) viajan en 'audios'; en LinkaForm van en Documento
+                'incidente_documento':            (incidencia.get('documento') or []) + (incidencia.get('audios') or []),
             })
         return incidencias
 
@@ -20977,6 +21310,19 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
             incidencias_list.append(new_item)
         return incidencias_list
 
+    def _url_registro_check(self, check):
+        """
+        URL del registro del check de area. Si el check ya es una fila existente de la
+        bitacora (no trae _id) conserva la url guardada; nunca escribe '.../None'.
+        """
+        check_id = check.get('_id')
+        if check_id:
+            return f"{self.settings.config.get('WEB_PROTOCOL','https')}://{self.settings.config.get('WEB_HOST','app.linkaform.com')}/#/records/detail/{check_id}"
+        previa = self.unlist(check.get('url_registro_rondin') or '')
+        if isinstance(previa, str) and previa and not previa.rstrip('/').endswith('/None'):
+            return previa
+        return ''
+
     def bitacora_set_area_format(self, bitacora, check):
         """
         Formatea un registro con leyendas al formato que ocupa el grupo
@@ -21002,7 +21348,8 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
             self.f['fecha_inspeccion_area']: fecha,
             self.f['foto_evidencia_area_rondin']: check.get('foto_evidencia_area', []),
             self.f['comentario_area_rondin']: check.get('comentario_check_area', check.get('comentario_area_rondin', '')),
-            self.f['url_registro_rondin']: f"{self.settings.config.get('WEB_PROTOCOL','https')}://{self.settings.config.get('WEB_HOST','app.linkaform.com')}/#/records/detail/{check.get('_id')}",
+            self.f['url_registro_rondin']: self._url_registro_check(check),
+            self.f['url_inspeccion_area_rondin']: (self.unlist(check.get('url_inspeccion') or check.get('url_inspeccion_area_rondin') or '')),
             self.f['duracion_traslado_area']: 0,
         }
         return res
@@ -21078,7 +21425,7 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                             self.f['comentario_incidente_bitacora']: incidencia.get('comentario', ''),
                             self.f['incidente_accion']: incidencia.get('accion', ''),
                             self.f['incidente_evidencia']: incidencia.get('evidencia', ''),
-                            self.f['incidente_documento']: incidencia.get('documento', ''),
+                            self.f['incidente_documento']: (incidencia.get('documento') or []) + (incidencia.get('audios') or []),
                         })
                         incidencias_list.append(item)
                     answers[self.f['grupo_incidencias_check']] = incidencias_list
@@ -21420,6 +21767,33 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
 
         comentarios_in_couch = data.get('record', {}).get('comentarios_rondin', [])
         comentarios_in_lkf = bitacora_in_lkf.get('grupo_comentarios_generales', [])
+        f_evid = self.f.get('grupo_comentarios_generales_evidencia')
+        f_doc = self.f.get('grupo_comentarios_generales_documento')
+
+        def _files(lst):
+            return [i for i in (lst or []) if isinstance(i, dict) and i.get('file_url')]
+
+        def _row(fecha, texto, evidencia=None, documento=None):
+            row = {
+                self.f['grupo_comentarios_generales_fecha']: fecha,
+                self.f['grupo_comentarios_generales_texto']: texto,
+            }
+            if f_evid and evidencia:
+                row[f_evid] = evidencia
+            if f_doc and documento:
+                row[f_doc] = documento
+            return row
+
+        # En couch la multimedia que no es imagen (audios, videos, etc.) viene en
+        # 'audios' / 'documento'; en LinkaForm todo eso va al campo Documentos.
+        couch_por_clave = {}
+        for comentario in comentarios_in_couch:
+            clave = (comentario.get('fecha', ''), comentario.get('texto', ''))
+            couch_por_clave[clave] = (
+                _files(comentario.get('evidencia')) + _files(comentario.get('fotos')),
+                _files(comentario.get('documento')) + _files(comentario.get('audios')),
+            )
+
         comentarios_existentes = set()
         comentarios_finales = []
 
@@ -21427,21 +21801,18 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
             fecha = comentario.get('grupo_comentarios_generales_fecha', '')
             texto = comentario.get('grupo_comentarios_generales_texto', '')
             comentarios_existentes.add((fecha, texto))
-
-        for comentario in comentarios_in_lkf:
-            comentarios_finales.append({
-                self.f['grupo_comentarios_generales_fecha']: comentario.get('grupo_comentarios_generales_fecha', ''),
-                self.f['grupo_comentarios_generales_texto']: comentario.get('grupo_comentarios_generales_texto', '')
-            })
+            evidencia = comentario.get('grupo_comentarios_generales_evidencia') or couch_por_clave.get((fecha, texto), ([], []))[0]
+            documento = comentario.get('grupo_comentarios_generales_documento') or couch_por_clave.get((fecha, texto), ([], []))[1]
+            comentarios_finales.append(_row(fecha, texto, evidencia, documento))
 
         for comentario in comentarios_in_couch:
             fecha = comentario.get('fecha', '')
             texto = comentario.get('texto', '')
+
             if (fecha, texto) not in comentarios_existentes:
-                comentarios_finales.append({
-                    self.f['grupo_comentarios_generales_fecha']: fecha,
-                    self.f['grupo_comentarios_generales_texto']: texto
-                })
+                evidencia, documento = couch_por_clave[(fecha, texto)]
+                comentarios_finales.append(_row(fecha, texto, evidencia, documento))
+                comentarios_existentes.add((fecha, texto))
 
         answers[self.f['grupo_comentarios_generales']] = comentarios_finales
         if answers:
