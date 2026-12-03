@@ -787,6 +787,14 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                 status = 'Error'
         return status
 
+    def same_user_id(self, user_id):
+        """Normaliza un id de usuario a int para compararlo (puede llegar como str o en lista)."""
+        user_id = self.unlist(user_id)
+        try:
+            return int(user_id)
+        except (TypeError, ValueError):
+            return None
+
     def guard_user_id(self, guard):
         """
         Id de usuario de un guardia del check-in de caseta. Los check-ins creados desde
@@ -6747,13 +6755,24 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
             for guard in rec_guards
             if not guard.get(self.checkin_fields['checkout_date'])
         )
+        actual_guard_id = self.same_user_id(user_id)
         for guard in rec_guards:
             fecha_cierre_turno = guard.get(self.checkin_fields['checkout_date'])
             guard_id = self.guard_user_id(guard)
-            actual_guard_id = user_id
-            if not fecha_cierre_turno and guards_in > 1 and guard_id == actual_guard_id:
-                resp = self.do_checkout_aux_guard(user_id=guard_id, checkin_id=checkin_id, guards=[actual_guard_id], location=location, area=area, fotografia=fotografia)
+            if not fecha_cierre_turno and guards_in > 1 and self.same_user_id(guard_id) == actual_guard_id:
+                resp = self.do_checkout_aux_guard(user_id=guard_id, checkin_id=checkin_id, guards=[self.same_user_id(guard_id)], location=location, area=area, fotografia=fotografia)
                 return resp
+
+        #! Quien cierra ya no esta dentro (p. ej. le dio dos veces a "Cerrar turno") y siguen
+        #! guardias en la caseta: no se cierra la caseta completa salvo que sea un cierre forzado.
+        caller_inside = any(
+            not guard.get(self.checkin_fields['checkout_date'])
+            and self.same_user_id(self.guard_user_id(guard)) == actual_guard_id
+            for guard in rec_guards
+        )
+        if not guards and not forzar and guards_in > 0 and not caller_inside:
+            msg = "Tu turno ya está cerrado. La caseta no se cerró porque todavía hay guardias dentro."
+            return self.LKFException({"msg": msg, "title": "Advertencia"})
 
         if not guards:
             checkin_answers[self.checkin_fields['commentario_checkin_caseta']] = \
