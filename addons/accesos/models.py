@@ -1506,9 +1506,7 @@ class AccesosModel(Base):
             'no_referencia_remolque': '6a443aa0f4bede456259a441',
             'num_sello': '6a319693884bec802c94fa45',
             # Origen del sello esperado de la unidad: ia | logistica | manual.
-            # Campo pedido en el grupo de remolques de la forma; mientras no exista
-            # queda en None y no se lee ni se escribe (ver origen_sello_answer).
-            'origen_sello': None,
+            'origen_sello': '6b11c785bcd0f9fcb044ba6f',
             'num_caja_contenedor': '6a319693884bec802c94fa46',
             'placas_de_caja': '6a319693884bec802c94fa47',
             'color_remolque_contenedor': '6a440b059581538d55b3565e',
