@@ -1287,7 +1287,7 @@ class EmpleadosMixin:
                 asignados[x["perfil"]["id"]] = asignados.get(x["perfil"]["id"], 0) + 1
             perfiles = [{**p["perfil"], "cantidad": p["cantidad"], "asignados": asignados.get(p["perfil"]["id"], 0),
                          "ya_lo_tiene": p["perfil"]["id"] in mios} for p in d["perfiles"]]
-            items.append({"id": d["id"], "folio": d["folio"], "objeto": d["objeto"], "cliente": d["cliente"],
+            items.append({"id": d["id"], "folio": d["folio"], "objeto": d["objeto"], "cliente": d["cliente"], "servicios": d["servicios"],
                           "vigencia": {"inicio": d["inicio"], "fin": d["fin"]}, "estatus_contrato": d["estatus"],
                           "perfiles": perfiles, "coincide": [p for p in perfiles if p["ya_lo_tiene"]]})
         if cliente_id:
