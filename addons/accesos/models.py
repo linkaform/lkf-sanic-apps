@@ -93,6 +93,7 @@ class AccesosModel(Base):
         self.SESIONES_FORM = self.lkm.form_id('sesiones_de_capacitacion', 'id')
         self.MANTENIMIENTOS_FORM = self.lkm.form_id('mantenimientos_de_activos', 'id')
         self.SANCIONES_FORM = self.lkm.form_id('sanciones', 'id')
+        self.CONEXIONES_FORM = self.lkm.form_id('conexiones_entre_cuentas', 'id')
         self.ctr_f = CONTRATISTAS_FIELDS
 
         self.last_check_in = []
