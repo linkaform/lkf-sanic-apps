@@ -232,7 +232,10 @@ class LlamadaRemota:
         if r.status_code >= 400 or not j.get("success", True) or j.get("error"):
             detalle = j.get("error") or j.get("exception") or r.text[:300]
             raise SyncError(f"La cuenta {self.cuenta} rechazó {op}: {str(detalle)[:400]}", j)
-        return ((j.get("response") or {}).get("data")) if "response" in j else j.get("data")
+        data = ((j.get("response") or {}).get("data")) if "response" in j else j.get("data")
+        if isinstance(data, dict) and data.get("error"):  # opción que el script no conoce
+            raise SyncError(f"La cuenta {self.cuenta} rechazó {op}: {str(data['error'])[:300]}", j)
+        return data
 
 
 # ---------------------------------------------------------------------- mixin
@@ -477,15 +480,19 @@ class SyncContratosMixin:
         user_id = str((self.user or {}).get("user_id") or "")
         relacion_id = str(payload.get("relacion_id") or "")
         con = None
+        # Una conexión suspendida solo recibe el aviso para reanudarla.
+        estados = ["Aceptada", "Suspendida"] if op == "conexion_estado" else ["Aceptada"]
         if user_id and relacion_id and getattr(self, "CONEXIONES_FORM", None):
             con = self._ctr_find(self.CONEXIONES_FORM, {
                 f"answers.{fx['usuario_entrante_id']}": user_id,
                 f"answers.{fx['relacion_id']}": relacion_id,
-                f"answers.{fx['estado']}": _opt("Aceptada"),
+                f"answers.{fx['estado']}": {"$in": [_opt(e) for e in estados]},
             }, one=True)
         if not con:
             self._ctr_error("Sin conexión aceptada para este usuario y relación.", 403)
         rol = label(ROLES, (con.get("answers") or {}).get(fx["rol_local"]))
+        if op == "conexion_estado":
+            return self._sync_in_conexion_estado(self.sync_yo(), relacion_id, payload, con)
         handlers = {
             "ping": (None, self._sync_in_ping),
             "contrato": ("Contratista", self._sync_in_contrato),
@@ -493,6 +500,7 @@ class SyncContratosMixin:
             "decision_documento": ("Contratista", self._sync_in_decision_documento),
             "aceptar_contrato": ("Cliente", self._sync_in_aceptar_contrato),
             "documento": ("Cliente", self._sync_in_documento),
+            "pedir_contratos": ("Cliente", self._sync_in_pedir_contratos),
         }
         if op not in handlers:
             self._ctr_error(f"Operación de sincronización desconocida: {op}", 404)

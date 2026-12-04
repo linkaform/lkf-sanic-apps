@@ -1,0 +1,385 @@
+# -*- coding: utf-8 -*-
+"""Conexiones entre cuentas de Contratistas: invitación y alta (paso 2).
+
+1. El cliente invita desde una relación (`invitar_conexion`): su Conexión nace
+   Invitada con un token de un uso (solo se guarda su hash, vence en 7 días). El
+   front arma la liga con el token.
+2. El contratista abre la liga con sesión en SU cuenta: `ver_invitacion` (cuenta
+   del cliente, pública) dice quién lo invita.
+3. Acepta (`aceptar_conexion`, en su cuenta): da de alta su usuario de relación
+   y llama `canjear_invitacion` (cuenta del cliente, pública) con el token y las
+   credenciales de ese usuario, cifradas.
+4. El cliente entra con esas credenciales (así sabe de qué cuenta son), da de
+   alta su propio usuario de relación, deja la Conexión Aceptada y responde con
+   sus credenciales, cifradas. El contratista guarda su Conexión Aceptada y le
+   pide los contratos que ya existían.
+
+Las API keys viajan solo entre servidores y cifradas con LKF_SYNC_KEY (la misma
+en todas las cuentas de un ambiente). Los usuarios de relación se crean al
+aceptar; si algo falla a medias se puede reintentar: el alta reusa el usuario
+por nombre (`sync-<cuenta remota>-<folio de la relación>`).
+"""
+import hashlib
+import json
+import os
+import secrets
+import threading
+from datetime import datetime, timedelta
+
+import pytz
+import requests
+from bson import ObjectId
+
+from .contratistas_sync import SCRIPT_SYNC, ROLES, ESTADOS_CONEXION, SyncError, label, sync_cifrar, sync_descifrar, _opt
+
+SCRIPT_CONEXIONES = "conexiones_sdk.py"
+VIGENCIA_TOKEN = timedelta(days=7)
+
+
+def _hash(token):
+    return hashlib.sha256(str(token).encode()).hexdigest()
+
+
+def _usuario(cuenta, folio):
+    """Usuario de relación: LinkaForm solo acepta minúsculas, números, @ + . - (< 75)."""
+    import re
+    return re.sub(r"[^a-z0-9@+.\-]", "-", f"sync-{cuenta}-{folio}".lower())[:74]
+
+
+def _ahora():
+    return datetime.now(pytz.utc)
+
+
+class ConexionesMixin:
+    """Se mezcla en Accesos junto con SyncContratosMixin."""
+
+    def _cnx_error(self, msg, status=400):
+        return self.LKFException({"title": "Conexiones", "msg": msg, "status_code": status})
+
+    def _cnx_requiere_forma(self):
+        if not getattr(self, "CONEXIONES_FORM", None):
+            self._cnx_error("La forma Conexiones entre cuentas no está instalada en esta cuenta.", 409)
+
+    def _cnx_de_relacion(self, relacion_id):
+        fx = self.ctr_f["conexiones_entre_cuentas"]
+        return self._ctr_find(self.CONEXIONES_FORM, {f"answers.{fx['relacion_id']}": str(relacion_id)}, one=True)
+
+    def cnx_out(self, rec):
+        """Lo que ve el front: nunca credenciales ni el hash."""
+        fx = self.ctr_f["conexiones_entre_cuentas"]
+        a = rec.get("answers") or {}
+        return {
+            "id": str(rec["_id"]),
+            "relacion_id": a.get(fx["relacion_id"]) or "",
+            "relacion": a.get(fx["relacion"]) or "",
+            "cuenta_remota": a.get(fx["cuenta_remota"]) or "",
+            "rol": label(ROLES, a.get(fx["rol_local"])),
+            "estado": label(ESTADOS_CONEXION, a.get(fx["estado"])),
+            "email_invitado": a.get(fx["email_invitado"]) or "",
+            "token_vence": a.get(fx["token_vence"]) or "",
+        }
+
+    # ------------------------------------------------- usuario de relación
+
+    def _cnx_api(self):
+        c = self.settings.config
+        return f"{c.get('PROTOCOL') or 'https'}://{c.get('HOST') or 'app.linkaform.com'}/api/infosync"
+
+    def _cnx_jwt_cuenta(self):
+        """JWT del dueño de la cuenta (login con la API key de la cuenta)."""
+        c = self.settings.config
+        r = requests.post(f"{self._cnx_api()}/user_admin/login/",
+                          json={"username": c.get("USERNAME"), "api_key": c.get("APIKEY")}, timeout=60)
+        j = r.json() if r.content else {}
+        if r.status_code != 200 or not j.get("jwt"):
+            self._cnx_error(f"La cuenta no pudo iniciar sesión con su API key (HTTP {r.status_code}).", 500)
+        return j["jwt"], (j.get("user") or {}).get("id")
+
+    def cnx_alta_usuario(self, username, nombre):
+        """Usuario de relación en ESTA cuenta, listo para que la otra lo use:
+        activo, con licencia, con API key y con sync_sdk.py compartido. Si ya
+        existe (reintento) lo reusa. Regresa (user_id, api_key)."""
+        api = self._cnx_api()
+        lk = self.sync_yo_remoto().api  # como la cuenta, no como quien llama
+        jwt, owner_id = self._cnx_jwt_cuenta()
+        h = {"Authorization": f"Bearer {jwt}"}
+
+        def buscar():
+            objs = requests.get(f"{api}/user_admin/?limit=0", headers=h, timeout=60).json().get("objects", [])
+            return next((o for o in objs if o.get("username") == username), None)
+
+        u = buscar()
+        if not u:
+            pw = secrets.token_urlsafe(24)  # nadie la usa: entra con API key
+            res = lk.create_user({
+                "first_name": nombre[:60], "username": username, "email": f"{username}@example.com",
+                "password": pw, "password2": pw, "position": "Usuario de relación", "permissions": []})
+            u = buscar()
+            if not u:
+                self._cnx_error(f"No se pudo crear el usuario de relación {username}: "
+                                f"{str(res.get('json') or res.get('status_code'))[:200]}", 500)
+        if not u.get("is_active"):
+            lk.activate_user(username)
+
+        lic = requests.get(f"{api}/licenses/?limit=0", headers=h, timeout=60).json().get("objects", [])
+        if not any(str(o.get("user_id") or "") == str(u["id"]) for o in lic):
+            libre = next((o for o in lic if not o.get("user_id")), None)
+            if not libre:
+                self._cnx_error("La cuenta no tiene licencias libres para el usuario de relación.", 409)
+            c = self.settings.config
+            r = requests.post(f"{api}/licenses/allocate/", json=[{"username": username, "token": libre["token"]}],
+                              headers={"Authorization": f"ApiKey {c.get('USERNAME')}:{c.get('APIKEY')}"}, timeout=60)
+            if r.status_code != 200:
+                self._cnx_error(f"No se pudo asignar licencia a {username} (HTTP {r.status_code}).", 500)
+
+        detalle = requests.get(f"{api}/user_admin/{u['id']}/", headers=h, timeout=60).json()
+        if not detalle.get("api_key"):
+            requests.post(f"{api}/user_admin/create_lkf_apikey/", json={"user_id": u["id"]}, headers=h, timeout=60)
+            detalle = requests.get(f"{api}/user_admin/{u['id']}/", headers=h, timeout=60).json()
+        api_key = detalle.get("api_key")
+        if not api_key:
+            self._cnx_error(f"No se pudo generar la API key de {username}.", 500)
+
+        self._cnx_compartir_sync(lk, api, h, owner_id, u["id"])
+        return str(u["id"]), api_key
+
+    def _cnx_compartir_sync(self, lk, api, h, owner_id, user_id):
+        """Comparte SOLO sync_sdk.py con el usuario de relación (el runner no le
+        deja correr nada que no tenga compartido)."""
+        r = requests.get(f"{api}/user_admin/{owner_id}/scripts/?limit=0&flat=true", headers=h, timeout=60)
+        script = next((o for o in (r.json() if r.status_code == 200 else {}).get("objects", [])
+                       if o.get("name") == SCRIPT_SYNC), None)
+        if not script:
+            if json.loads(os.environ.get("LKF_SYNC_RUN_URLS") or "{}"):
+                return  # local: el miniback corre por nombre y no pide compartir
+            self._cnx_error(f"{SCRIPT_SYNC} no está instalado en esta cuenta.", 409)
+        res = lk.share_script({"file_shared": f"/api/infosync/get_scripts/{script['id']}/",
+                                         "owner": f"/api/infosync/user/{user_id}/", "perm": "can_read_item"})
+        if res.get("status_code") not in (200, 201, 202, 400):  # 400 = ya estaba compartido
+            self._cnx_error(f"No se pudo compartir {SCRIPT_SYNC} (HTTP {res.get('status_code')}).", 500)
+
+    # -------------------------------------------------- cuenta del cliente
+
+    def invitar_conexion(self, relacion_id, email=""):
+        """Conexión Invitada de la relación (o token nuevo si ya estaba
+        invitada). Regresa el token: solo se ve aquí."""
+        self._cnx_requiere_forma()
+        fx, fr = self.ctr_f["conexiones_entre_cuentas"], self.ctr_f["relaciones_entre_empresas"]
+        rel = self._rel_visible(str(relacion_id or ""))
+        ra = rel.get("answers") or {}
+        if self.ctr_empresa_activa_id() != str(ra.get(fr["cliente_id"]) or ""):
+            self._cnx_error("Solo el cliente de la relación puede invitar al contratista.", 403)
+        previa = self._cnx_de_relacion(rel["_id"])
+        if previa and label(ESTADOS_CONEXION, (previa.get("answers") or {}).get(fx["estado"])) != "Invitada":
+            self._cnx_error("Esta relación ya tiene una conexión con la cuenta del contratista.", 409)
+        token = secrets.token_urlsafe(32)
+        a = dict((previa or {}).get("answers") or {})
+        a.update({
+            fx["relacion_id"]: str(rel["_id"]),
+            fx["relacion"]: f"{ra.get(fr['cliente']) or ''} → {ra.get(fr['contratista']) or ''}",
+            fx["rol_local"]: _opt("Cliente"), fx["estado"]: _opt("Invitada"),
+            fx["email_invitado"]: str(email or "").strip().lower(),
+            fx["token_hash"]: _hash(token),
+            fx["token_vence"]: (_ahora() + VIGENCIA_TOKEN).strftime("%Y-%m-%d %H:%M:%S"),
+        })
+        yo = self.sync_yo_remoto()
+        conexion_id = str(previa["_id"]) if previa else str(ObjectId())
+        yo.upsert(self.CONEXIONES_FORM, conexion_id, a, "invitar_conexion")
+        return {"conexion": self.cnx_out(self._ctr_get(self.CONEXIONES_FORM, conexion_id)),
+                "cuenta": self.sync_mi_cuenta(), "token": token}
+
+    def _cnx_invitacion(self, conexion_id, token):
+        """Conexión Invitada cuyo token es este y no ha vencido."""
+        self._cnx_requiere_forma()
+        fx = self.ctr_f["conexiones_entre_cuentas"]
+        rec = self._ctr_get(self.CONEXIONES_FORM, str(conexion_id or ""))
+        a = (rec or {}).get("answers") or {}
+        if (not rec or not token or label(ESTADOS_CONEXION, a.get(fx["estado"])) != "Invitada"
+                or not secrets.compare_digest(str(a.get(fx["token_hash"]) or ""), _hash(token))):
+            self._cnx_error("La invitación no es válida o ya se usó.", 404)
+        vence = datetime.strptime(a.get(fx["token_vence"]) or "1970-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
+        if pytz.utc.localize(vence) < _ahora():
+            self._cnx_error("La invitación venció. Pide al cliente una liga nueva.", 410)
+        return rec
+
+    def ver_invitacion(self, conexion_id, token):
+        """Pública (con token): lo que el contratista necesita para decidir."""
+        fr = self.ctr_f["relaciones_entre_empresas"]
+        a = self._cnx_invitacion(conexion_id, token).get("answers") or {}
+        rel = self._ctr_get(self.RELACIONES_FORM, a.get(self.ctr_f["conexiones_entre_cuentas"]["relacion_id"]))
+        ra = (rel or {}).get("answers") or {}
+        return {"cuenta": self.sync_mi_cuenta(), "relacion_id": str((rel or {}).get("_id") or ""),
+                "relacion_folio": ra.get(fr["folio"]) or "", "cliente": ra.get(fr["cliente"]) or "",
+                "contratista": ra.get(fr["contratista"]) or ""}
+
+    def canjear_invitacion(self, conexion_id, token, credenciales):
+        """Pública (con token). El contratista manda su usuario de relación; se
+        entra con él para saber de qué cuenta es. Regresa el nuestro."""
+        fx, fr, fe = (self.ctr_f[k] for k in ("conexiones_entre_cuentas", "relaciones_entre_empresas", "empresas"))
+        rec = self._cnx_invitacion(conexion_id, token)
+        try:
+            cred = json.loads(sync_descifrar(credenciales))
+        except (SyncError, ValueError, TypeError):
+            self._cnx_error("Las credenciales de la invitación no son válidas.", 400)
+        r = requests.post(f"{self._cnx_api()}/user_admin/login/",
+                          json={"username": cred.get("username"), "api_key": cred.get("api_key")}, timeout=60)
+        j = r.json() if r.content else {}
+        cuenta = str(((j.get("user") or {}).get("parent_info") or {}).get("id") or "")
+        if r.status_code != 200 or not cuenta:
+            self._cnx_error("No se pudo entrar con el usuario de relación del contratista.", 400)
+        if cuenta == self.sync_mi_cuenta():
+            self._cnx_error("No se puede conectar una cuenta consigo misma.", 400)
+
+        a = dict(rec.get("answers") or {})
+        rel = self._ctr_get(self.RELACIONES_FORM, a.get(fx["relacion_id"]))
+        ra = (rel or {}).get("answers") or {}
+        username = _usuario(cuenta, ra.get(fr['folio']) or str(rel['_id'])[-6:])
+        user_id, api_key = self.cnx_alta_usuario(username, f"Sync cuenta {cuenta} · {ra.get(fr['contratista']) or ''}")
+        a.update({
+            fx["cuenta_remota"]: cuenta, fx["estado"]: _opt("Aceptada"),
+            fx["usuario_entrante_id"]: user_id, fx["usuario_entrante"]: username,
+            fx["usuario_saliente"]: cred["username"], fx["api_key_saliente"]: sync_cifrar(cred["api_key"]),
+            fx["token_hash"]: "", fx["token_vence"]: "",
+        })
+        yo = self.sync_yo_remoto()
+        yo.upsert(self.CONEXIONES_FORM, str(rec["_id"]), a, "canjear_invitacion")
+        emp = self._ctr_get(self.EMPRESAS_FORM, ra.get(fr["contratista_id"]))
+        if emp and str((emp.get("answers") or {}).get(fe["cuenta_id"]) or "") != cuenta:
+            yo.upsert(self.EMPRESAS_FORM, str(emp["_id"]), {**emp["answers"], fe["cuenta_id"]: cuenta}, "canjear_invitacion")
+        return {"cuenta": self.sync_mi_cuenta(), "relacion_id": str(rel["_id"]), "relacion": a.get(fx["relacion"]),
+                "credenciales": sync_cifrar(json.dumps({"username": username, "api_key": api_key}))}
+
+    def _sync_in_pedir_contratos(self, yo, relacion_id, p):
+        """El contratista recién conectado pide los contratos que ya existían."""
+        fc = self.ctr_f["contratos_de_servicio"]
+        hechos = []
+        for c in yo._ctr_find(yo.CONTRATOS_FORM, {f"answers.{fc['relacion_id']}": relacion_id}):
+            try:
+                yo.sync_contrato_a_contratista(str(c["_id"]))
+                hechos.append(str(c["_id"]))
+            except Exception as e:  # noqa: BLE001
+                print(f"[sync] contrato {c['_id']} no se pudo mandar: {e}")
+        return {"contratos": hechos}
+
+    # ---------------------------------------------- cuenta del contratista
+
+    def _cnx_llamar_publico(self, cuenta, op, payload):
+        """Corre conexiones_sdk.py de la otra cuenta sin sesión (público)."""
+        locales = json.loads(os.environ.get("LKF_SYNC_RUN_URLS") or "{}")
+        url = locales.get(str(cuenta)) or f"{self._cnx_api()}/scripts/run/"
+        body = {"script_name": SCRIPT_CONEXIONES, "account_id": int(cuenta), "option": op, **payload}
+        r = requests.post(url, json=body, timeout=180)
+        try:
+            j = r.json()
+        except ValueError:
+            j = {}
+        if r.status_code >= 400 or not j.get("success", True) or j.get("error"):
+            detalle = j.get("error") or j.get("exception") or r.text[:300]
+            self._cnx_error(f"La cuenta {cuenta} rechazó la invitación: {str(detalle)[:400]}", 502)
+        return ((j.get("response") or {}).get("data")) if "response" in j else j.get("data")
+
+    def revisar_invitacion(self, cuenta, conexion_id, token):
+        """El contratista ve, desde SU cuenta, quién lo invita (antes de aceptar)."""
+        cuenta = str(cuenta or "").strip()
+        if not cuenta.isdigit() or cuenta == self.sync_mi_cuenta():
+            self._cnx_error("La cuenta del cliente no es válida.", 400)
+        inv = self._cnx_llamar_publico(cuenta, "ver_invitacion", {"conexion_id": conexion_id, "token": token}) or {}
+        previa = self._cnx_de_relacion(inv.get("relacion_id")) if getattr(self, "CONEXIONES_FORM", None) else None
+        fx = self.ctr_f["conexiones_entre_cuentas"]
+        ya = bool(previa) and label(ESTADOS_CONEXION, (previa.get("answers") or {}).get(fx["estado"])) == "Aceptada"
+        return {**inv, "ya_conectada": ya}
+
+    def aceptar_conexion(self, cuenta, conexion_id, token):
+        """El contratista acepta la invitación desde SU cuenta."""
+        self._cnx_requiere_forma()
+        fx = self.ctr_f["conexiones_entre_cuentas"]
+        cuenta = str(cuenta or "").strip()
+        if not cuenta.isdigit() or cuenta == self.sync_mi_cuenta():
+            self._cnx_error("La cuenta del cliente no es válida.", 400)
+        inv = self._cnx_llamar_publico(cuenta, "ver_invitacion", {"conexion_id": conexion_id, "token": token}) or {}
+        relacion_id = str(inv.get("relacion_id") or "")
+        if not relacion_id:
+            self._cnx_error("La invitación no trae la relación.", 502)
+        previa = self._cnx_de_relacion(relacion_id)
+        if previa and label(ESTADOS_CONEXION, (previa.get("answers") or {}).get(fx["estado"])) == "Aceptada":
+            self._cnx_error("Ya estás conectado con esta cuenta.", 409)
+
+        username = _usuario(cuenta, inv.get('relacion_folio') or relacion_id[-6:])
+        user_id, api_key = self.cnx_alta_usuario(username, f"Sync cuenta {cuenta} · {inv.get('cliente') or ''}")
+        res = self._cnx_llamar_publico(cuenta, "canjear_invitacion", {
+            "conexion_id": conexion_id, "token": token,
+            "credenciales": sync_cifrar(json.dumps({"username": username, "api_key": api_key}))}) or {}
+        try:
+            cred = json.loads(sync_descifrar(res.get("credenciales")))
+        except (SyncError, ValueError, TypeError):
+            self._cnx_error("La cuenta del cliente respondió sin credenciales válidas.", 502)
+
+        a = dict((previa or {}).get("answers") or {})
+        a.update({
+            fx["relacion_id"]: relacion_id, fx["relacion"]: res.get("relacion") or "",
+            fx["cuenta_remota"]: cuenta, fx["rol_local"]: _opt("Contratista"), fx["estado"]: _opt("Aceptada"),
+            fx["usuario_entrante_id"]: user_id, fx["usuario_entrante"]: username,
+            fx["usuario_saliente"]: cred["username"], fx["api_key_saliente"]: sync_cifrar(cred["api_key"]),
+        })
+        mio_id = str(previa["_id"]) if previa else str(ObjectId())
+        self.sync_yo_remoto().upsert(self.CONEXIONES_FORM, mio_id, a, "aceptar_conexion")
+        con = self._ctr_get(self.CONEXIONES_FORM, mio_id)
+        # Los contratos que ya existían tardan (~12 s c/u): llegan en segundo plano.
+        threading.Thread(target=self._cnx_pedir_contratos, args=(con,), daemon=True).start()
+        return {"conexion": self.cnx_out(con)}
+
+    def _cnx_pedir_contratos(self, con):
+        try:
+            r = self.sync_llamar(con, "pedir_contratos", {}) or {}
+            print(f"[sync] pedir_contratos: {len(r.get('contratos') or [])} contrato(s)")
+        except Exception as e:  # noqa: BLE001
+            print(f"[sync] pedir_contratos falló: {e}")
+
+    # ------------------------------------------------------ ambas cuentas
+
+    def list_conexiones(self, relacion_id=None):
+        self._cnx_requiere_forma()
+        fx = self.ctr_f["conexiones_entre_cuentas"]
+        mi_empresa = self.ctr_empresa_activa_id()
+        match = {f"answers.{fx['relacion_id']}": str(relacion_id)} if relacion_id else {}
+        out = []
+        for rec in self._ctr_find(self.CONEXIONES_FORM, match):
+            rid = (rec.get("answers") or {}).get(fx["relacion_id"])
+            try:
+                self._rel_visible(rid, mi_empresa)
+            except Exception:  # noqa: BLE001 — relación ajena o todavía no llegó
+                if label(ROLES, (rec.get("answers") or {}).get(fx["rol_local"])) != "Contratista":
+                    continue
+            out.append(self.cnx_out(rec))
+        return out
+
+    def estado_conexion(self, conexion_id, estado):
+        """Suspender o reanudar. Se avisa a la otra cuenta (best effort)."""
+        self._cnx_requiere_forma()
+        fx = self.ctr_f["conexiones_entre_cuentas"]
+        if estado not in ("Aceptada", "Suspendida"):
+            self._cnx_error("El estado solo puede ser Aceptada o Suspendida.")
+        rec = self._ctr_get(self.CONEXIONES_FORM, str(conexion_id or ""))
+        if not rec:
+            self._cnx_error("La conexión no existe.", 404)
+        a = dict(rec.get("answers") or {})
+        if label(ESTADOS_CONEXION, a.get(fx["estado"])) == "Invitada":
+            self._cnx_error("La conexión todavía no se acepta.", 409)
+        self._rel_visible(a.get(fx["relacion_id"]))
+        a[fx["estado"]] = _opt(estado)
+        self.sync_yo_remoto().upsert(self.CONEXIONES_FORM, str(rec["_id"]), a, "estado_conexion")
+        aviso = None
+        try:
+            self.sync_llamar(rec, "conexion_estado", {"estado": estado})
+        except Exception as e:  # noqa: BLE001
+            aviso = f"La otra cuenta no se enteró: {str(e)[:200]}"
+        return {"conexion": self.cnx_out(self._ctr_get(self.CONEXIONES_FORM, str(rec["_id"]))), "aviso": aviso}
+
+    def _sync_in_conexion_estado(self, yo, relacion_id, p, con):
+        fx = self.ctr_f["conexiones_entre_cuentas"]
+        estado = p.get("estado")
+        if estado not in ("Aceptada", "Suspendida"):
+            self._cnx_error("Estado no válido.")
+        a = {**(con.get("answers") or {}), fx["estado"]: _opt(estado)}
+        yo.sync_yo_remoto().upsert(yo.CONEXIONES_FORM, str(con["_id"]), a, "conexion_estado")
+        return {"estado": estado}

@@ -2655,6 +2655,26 @@ async def post_aceptar_contrato(request: Request):
     return json({"data": response}, status=200)
 
 
+@accesos_bp.post("/conexiones/<op>")
+async def post_conexiones(request: Request, op: str):
+    """Invitación y alta de Conexiones entre cuentas (conexiones_sdk.py).
+    ver_invitacion y canjear son públicas: las protege el token de la liga."""
+    p = _ocr_payload(request)
+    ops = {
+        "invitar_conexion": lambda: service.invitar_conexion(p.get("relacion_id"), p.get("email")),
+        "ver_invitacion": lambda: service.ver_invitacion(p.get("conexion_id"), p.get("token")),
+        "canjear_invitacion": lambda: service.canjear_invitacion(p.get("conexion_id"), p.get("token"), p.get("credenciales")),
+        "revisar_invitacion": lambda: service.revisar_invitacion(p.get("cuenta"), p.get("conexion_id"), p.get("token")),
+        "aceptar_conexion": lambda: service.aceptar_conexion(p.get("cuenta"), p.get("conexion_id"), p.get("token")),
+        "list_conexiones": lambda: service.list_conexiones(p.get("relacion_id")),
+        "estado_conexion": lambda: service.estado_conexion(p.get("conexion_id"), p.get("estado")),
+    }
+    if op not in ops:
+        return json({"error": f"Operación desconocida: {op}"}, status=404)
+    response = await asyncio.to_thread(ops[op])
+    return json({"data": response}, status=200)
+
+
 @accesos_bp.post("/sync/<op>")
 async def post_sync(request: Request, op: str):
     """Llamadas de la cuenta del cliente o del contratista (script sync_sdk.py).
