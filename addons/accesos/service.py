@@ -18902,6 +18902,7 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
         }
 
         inspecciones_creadas = []
+        self._validar_formas_inspeccion(record_id, data, ('tractor', 'contenedor'))
 
         for inspeccion in data:
             tipo   = inspeccion.get('tipo', '')
@@ -19103,18 +19104,35 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
 
         inspecciones_creadas = []
         cajas_nuevas = []
+        self._validar_formas_inspeccion(record_id, data, ('sello',))
 
         for inspeccion in data:
             tipo_bitacora = inspeccion.get('tipo')
             if tipo_bitacora not in ('sello', 'salida_sello'):
                 continue
 
+            # Forma de sello custom (configurada por ubicación): el front manda el
+            # field_id de cada dato, resuelto de los campos reales de la forma. Sin
+            # form_id (app móvil) se guarda en la default con sus field_id de siempre.
+            form_id = inspeccion.get('form_id') or self.INSPECCION_SELLO
+            ids, slot_map = f, SLOT_MAP
+            if str(form_id) != str(self.INSPECCION_SELLO):
+                field_ids = inspeccion.get('field_ids') or {}
+                if not field_ids:
+                    self.LKFException({
+                        'title': 'Inspección de sello sin campos',
+                        'msg': f'La forma de sello {form_id} es custom y no llegaron sus field_ids.',
+                        'status_code': 400,
+                    })
+                ids = {k: v for k, v in field_ids.items() if k != 'evidencias' and v}
+                slot_map = {k: v for k, v in (field_ids.get('evidencias') or {}).items() if v}
+
             answers = {}
             # N/A de sello (HLmando). Ambas llaves son opcionales: un payload sin
             # 'no_aplica' ni 'caja' se guarda exactamente igual que antes.
             no_aplica = bool(inspeccion.get('no_aplica'))
-            if 'no_aplica' in inspeccion and f.get('aplica_sello'):
-                answers[f['aplica_sello']] = 'no_aplica' if no_aplica else 'aplica'
+            if 'no_aplica' in inspeccion and ids.get('aplica_sello'):
+                answers[ids['aplica_sello']] = 'no_aplica' if no_aplica else 'aplica'
 
             # Caja capturada en el modal cuando la bitácora no tenía remolques
             # (recolección solo con tractor): se registra como remolque abajo.
@@ -19122,32 +19140,37 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
             if any(caja.get(k) for k in ('tipo', 'no_caja', 'placas')):
                 cajas_nuevas.append(caja)
 
-            if inspeccion.get('no_sello_revisado'):
-                answers[f['numero_de_sello_fisico']] = inspeccion['no_sello_revisado']
-            if inspeccion.get('no_sello_sistema'):
-                answers[f['numero_de_sello_esperado_revisado']] = inspeccion['no_sello_sistema']
-            if inspeccion.get('clasificacion_iso'):
+            if inspeccion.get('no_sello_revisado') and ids.get('numero_de_sello_fisico'):
+                answers[ids['numero_de_sello_fisico']] = inspeccion['no_sello_revisado']
+            if inspeccion.get('no_sello_sistema') and ids.get('numero_de_sello_esperado_revisado'):
+                answers[ids['numero_de_sello_esperado_revisado']] = inspeccion['no_sello_sistema']
+            if inspeccion.get('clasificacion_iso') and ids.get('tipo_de_sello_clasificacion_iso_17712'):
                 iso_raw = inspeccion['clasificacion_iso']
-                answers[f['tipo_de_sello_clasificacion_iso_17712']] = ISO_MAP.get(iso_raw, iso_raw.lower())
+                answers[ids['tipo_de_sello_clasificacion_iso_17712']] = ISO_MAP.get(iso_raw, iso_raw.lower())
             comentario = inspeccion.get('comentario') or ''
             if no_aplica:
                 # Se deja tambien en Comentarios para que el N/A se vea en el registro
                 # aunque el campo aplica_sello aun no exista en la forma.
                 comentario = f'No aplica (N/A). {comentario}'.strip()
-            if comentario:
-                answers[f['comentarios']] = comentario
+            if comentario and ids.get('comentarios'):
+                answers[ids['comentarios']] = comentario
 
+            # `valor` es el value real de la opción (formas custom); sin él se usa
+            # el label en minúsculas, como siempre (app móvil y forma default).
             vvtt = inspeccion.get('vvtt', []) or []
-            acciones_verificadas = [v['punto'].lower() for v in vvtt if v.get('verificado')]
-            if acciones_verificadas:
-                answers[f['matriz_vttt_marca_cada_accion_verificada']] = acciones_verificadas
+            acciones_verificadas = [
+                v.get('valor') or (v.get('punto') or '').lower()
+                for v in vvtt if v.get('verificado')
+            ]
+            if acciones_verificadas and ids.get('matriz_vttt_marca_cada_accion_verificada'):
+                answers[ids['matriz_vttt_marca_cada_accion_verificada']] = acciones_verificadas
 
             for evidencia in inspeccion.get('evidencias', []) or []:
-                field_id = SLOT_MAP.get(evidencia.get('slot', ''))
+                field_id = slot_map.get(evidencia.get('slot', ''))
                 if field_id and evidencia.get('file_url'):
                     answers[field_id] = [{'file_name': evidencia['file_name'], 'file_url': evidencia['file_url']}]
 
-            metadata = self.lkf_api.get_metadata(form_id=self.INSPECCION_SELLO)
+            metadata = self.lkf_api.get_metadata(form_id=form_id)
             inspeccion_id = self.object_id()
             metadata.update({
                 'id': inspeccion_id,
@@ -19385,12 +19408,17 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
         subtipo especificado es el catch-all — aplica a cualquier subtipo que no
         tenga su propia fila.
 
-        `norma` en el resultado es un indicador derivado, solo para mostrar en el
-        front (ej. badge "BASC"/"CTPAT" en el detalle de la visita) — NO se usa
-        como criterio de match arriba: si la ubicación tiene alguna fila con
-        Norma=BASC se considera BASC en conjunto, si no tiene ninguna es CTPAT
-        por default. No valida que todas las filas de la ubicación compartan la
-        misma norma (esa validación queda pendiente, fuera de alcance por ahora)."""
+        La norma es una etiqueta de la fila: la forma la decide la columna Forma,
+        no la norma. Por eso se regresa la norma de cada forma resuelta
+        (`norma_por_tipo`) y un resumen de las que de verdad aplican
+        (`norma_resumen`: basc, ctpat o mixta), para que el badge no diga BASC
+        cuando solo una fila lo es. Una forma default cuenta como CTPAT.
+        `norma` se conserva con su criterio de siempre (alguna fila BASC) porque
+        la app móvil lo lee.
+
+        La ubicación se compara sin espacios de más, mayúsculas ni acentos. Si
+        hay dos filas para la misma ubicación, tipo y subtipo, gana la última
+        (como siempre) y se avisa en `avisos`."""
         # self.lkm.form_id() regresa int — se castea a str para que coincida en tipo
         # con el form_id guardado en el catálogo (también numérico) y con las
         # constantes del frontend (TRACTOR_FORM_ID = "157729", como string).
@@ -19400,7 +19428,15 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
             'sello':      str(self.INSPECCION_SELLO),
         }
         if not ubicacion:
-            return dict(defaults, contenedor_por_subtipo={}, norma='ctpat')
+            return dict(
+                defaults,
+                contenedor_por_subtipo={},
+                norma='ctpat',
+                norma_por_tipo={'tractor': 'ctpat', 'contenedor': 'ctpat', 'sello': 'ctpat', 'contenedor_por_subtipo': {}},
+                norma_resumen='ctpat',
+                defaults=dict(defaults),
+                avisos=[],
+            )
 
         f = self.conf_flujo_transportistas_fields
         query = [
@@ -19431,29 +19467,120 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
         # herencia (se pierden en algún punto del MRO) aunque sí trae 'ubicacion' —
         # se usa el field_id fijo directo, mismo patrón que las medidas universales.
         FORMA_ID_DE_LA_FORMA_FIELD = '5d810a982628de5556500d56'
+        FORMA_NOMBRE_FIELD = '5d810a982628de5556500d55'
 
+        ubicacion_norm = self._normaliza_ubicacion(ubicacion)
         resueltas = dict(defaults)
         contenedor_por_subtipo = {}
+        norma_por_tipo = {'tractor': 'ctpat', 'contenedor': 'ctpat', 'sello': 'ctpat'}
+        norma_por_subtipo = {}
         normas_vistas = set()
+        filas_vistas = {}
+        avisos = []
         for fila in filas:
             fila_ubicacion = (fila.get(self.Location.UBICACIONES_CAT_OBJ_ID) or {}).get(self.mf['ubicacion'])
-            if fila_ubicacion != ubicacion:
+            if self._normaliza_ubicacion(fila_ubicacion) != ubicacion_norm:
                 continue
-            norma_fila = (fila.get(f['norma']) or '').strip()
+            norma_fila = (fila.get(f['norma']) or '').strip().lower()
             if norma_fila:
                 normas_vistas.add(norma_fila)
             tipo = fila.get(f['tipo_de_inspeccion'])
             subtipo = (fila.get(f['subtipo']) or '').strip()
-            forma_id = (fila.get(self.CATALOGO_FORMAS_CAT_OBJ_ID) or {}).get(FORMA_ID_DE_LA_FORMA_FIELD)
-            if not forma_id or tipo not in resueltas:
+            catalogo = fila.get(self.CATALOGO_FORMAS_CAT_OBJ_ID) or {}
+            forma_id = catalogo.get(FORMA_ID_DE_LA_FORMA_FIELD)
+            if tipo not in resueltas:
                 continue
+            nombre_fila = f'{tipo} {subtipo.replace("_", " ")}'.strip()
+            if not forma_id:
+                avisos.append(f'La fila de {nombre_fila} de {fila_ubicacion} no tiene forma; se usa la default.')
+                continue
+            clave = (tipo, subtipo if tipo == 'contenedor' else '')
+            if clave in filas_vistas:
+                nombre_forma = catalogo.get(FORMA_NOMBRE_FIELD) or forma_id
+                avisos.append(
+                    f'{fila_ubicacion} tiene más de una fila de {nombre_fila} en la configuración; '
+                    f'se usa la última ({nombre_forma}).'
+                )
+            filas_vistas[clave] = True
             if tipo == 'contenedor' and subtipo:
                 contenedor_por_subtipo[subtipo] = str(forma_id)
+                norma_por_subtipo[subtipo] = norma_fila or 'ctpat'
             else:
                 resueltas[tipo] = str(forma_id)
+                norma_por_tipo[tipo] = norma_fila or 'ctpat'
+
+        # Normas de las formas que de verdad se usan: tractor, sello y el
+        # contenedor de cada subtipo (su fila propia o, si no tiene, el catch-all).
+        normas_efectivas = {norma_por_tipo['tractor'], norma_por_tipo['sello']}
+        for subtipo in ('caja_seca', 'refrigerado'):
+            normas_efectivas.add(norma_por_subtipo.get(subtipo, norma_por_tipo['contenedor']))
+
         resueltas['contenedor_por_subtipo'] = contenedor_por_subtipo
         resueltas['norma'] = 'basc' if 'basc' in normas_vistas else 'ctpat'
+        resueltas['norma_por_tipo'] = dict(norma_por_tipo, contenedor_por_subtipo=norma_por_subtipo)
+        resueltas['norma_resumen'] = normas_efectivas.pop() if len(normas_efectivas) == 1 else 'mixta'
+        resueltas['defaults'] = dict(defaults)
+        resueltas['avisos'] = avisos
         return resueltas
+
+    def _normaliza_ubicacion(self, valor):
+        """Ubicación comparable: sin acentos, en minúsculas y sin espacios de más
+        ('Planta Durango ' = 'planta durango' = 'Planta Durángo')."""
+        if isinstance(valor, list):
+            valor = valor[0] if valor else ''
+        texto = unicodedata.normalize('NFKD', str(valor or '')).encode('ascii', 'ignore').decode()
+        return ' '.join(texto.lower().split())
+
+    def _formas_permitidas_bitacora(self, record_id):
+        """Formas de inspección que la configuración permite, por tipo, para la
+        ubicación de la bitácora. Sirve para no guardar una inspección en una forma
+        que no le toca a esa ubicación (ej. un front con la configuración vieja
+        en caché)."""
+        query = [
+            {'$match': {
+                '_id': ObjectId(record_id),
+                'form_id': self.BITACORA_TRANSPORTISTAS,
+                'deleted_at': {'$exists': False},
+            }},
+            {'$project': {
+                '_id': 0,
+                'ubicacion': f'$answers.{self.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID}.{self.mf["ubicacion"]}',
+            }},
+        ]
+        resultados = list(self.cr.aggregate(query))
+        ubicacion = (resultados[0] if resultados else {}).get('ubicacion')
+        if isinstance(ubicacion, list):
+            ubicacion = ubicacion[0] if ubicacion else None
+        formas = self.get_formas_inspeccion(ubicacion)
+        return ubicacion, {
+            'tractor':    {formas['tractor']},
+            'contenedor': {formas['contenedor'], *formas['contenedor_por_subtipo'].values()},
+            'sello':      {formas['sello']},
+        }
+
+    def _validar_formas_inspeccion(self, record_id, data, tipos):
+        """Rechaza el guardado completo, antes de crear cualquier registro, si una
+        inspección trae un form_id que la configuración no permite para la
+        ubicación. Sin form_id se conserva el comportamiento de siempre (forma
+        default), para no romper clientes que no lo mandan."""
+        con_forma = []
+        for inspeccion in data or []:
+            tipo_base = (inspeccion.get('tipo') or '').replace('salida_', '')
+            if tipo_base in tipos and inspeccion.get('form_id'):
+                con_forma.append((tipo_base, str(inspeccion['form_id'])))
+        if not con_forma:
+            return
+        ubicacion, permitidas = self._formas_permitidas_bitacora(record_id)
+        for tipo_base, form_id in con_forma:
+            if form_id not in permitidas[tipo_base]:
+                self.LKFException({
+                    'title': 'La forma de inspección no corresponde a la ubicación',
+                    'msg': (
+                        f'La forma {form_id} no está configurada para {tipo_base} en {ubicacion or "esta ubicación"}. '
+                        'La configuración pudo cambiar: recarga la página e intenta de nuevo.'
+                    ),
+                    'status_code': 400,
+                })
 
     def send_aviso_correo_transportista(self, record_id, email_to):
         if not email_to:
@@ -19550,17 +19677,30 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
                 ids_por_tipo.setdefault(tipo, []).append(record_id)
 
         fotos_por_record = {}
+        campos_por_forma = {}
         for tipo, ids in ids_por_tipo.items():
             form_id, fields = FORM_MAP[tipo]
+            # Se busca por _id sin filtrar la forma: una inspección guardada en una
+            # forma custom (configurada por ubicación) también debe salir.
             query = [
                 {'$match': {
-                    'form_id': form_id,
                     'deleted_at': {'$exists': False},
                     '_id': {'$in': [ObjectId(i) for i in ids]},
                 }},
-                {'$project': {'_id': 1, 'answers': 1}},
+                {'$project': {'_id': 1, 'form_id': 1, 'answers': 1}},
             ]
-            for reg_db in self.format_cr(self.cr.aggregate(query)):
+            registros_db = list(self.cr.aggregate(query))
+            de_forma_default = []
+            for reg_db in registros_db:
+                forma_reg = reg_db.pop('form_id', None)
+                if forma_reg == form_id:
+                    de_forma_default.append(reg_db)
+                    continue
+                if forma_reg not in campos_por_forma:
+                    campos_por_forma[forma_reg] = self._campos_de_forma(forma_reg)
+                fotos_por_record[str(reg_db['_id'])] = self._fotos_de_forma_custom(
+                    reg_db.get('answers') or {}, campos_por_forma[forma_reg])
+            for reg_db in self.format_cr(de_forma_default):
                 labeled = self._labels(reg_db, ids_label_dct=fields)
                 fotos = []
                 for key in FOTO_KEYS[tipo]:
@@ -19597,6 +19737,44 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
             }
             for registro in registros
         ]
+
+    def _campos_de_forma(self, form_id):
+        """Campos de una forma en orden (todas sus páginas). Lista vacía si no se
+        pueden leer: la galería no debe fallar completa por una forma."""
+        if not form_id:
+            return []
+        try:
+            forma = self.get_form_fields([form_id])[0]
+        except Exception:
+            return []
+        return [campo for pagina in forma['pages'] for campo in pagina['fields']]
+
+    def _fotos_de_forma_custom(self, answers, campos):
+        """Fotos de una inspección guardada en una forma custom, que no tiene
+        diccionario de slugs: cada campo de imágenes en el orden de la forma, con
+        el comentario del textarea que lo antecede (el mismo patrón radio →
+        textarea → images con el que el front captura, extractPuntos). Sin campos
+        de la forma se juntan las imágenes que haya en las respuestas."""
+        def imagenes(valor):
+            if not isinstance(valor, list):
+                return []
+            return [img for img in valor if isinstance(img, dict) and img.get('file_url')]
+
+        if not campos:
+            return [dict(img) for valor in answers.values() for img in imagenes(valor)]
+
+        fotos = []
+        for i, campo in enumerate(campos):
+            if campo.get('field_type') != 'images':
+                continue
+            previo = campos[i - 1] if i > 0 else {}
+            comentario = answers.get(previo.get('field_id')) if previo.get('field_type') == 'textarea' else None
+            for img in imagenes(answers.get(campo.get('field_id'))):
+                foto = dict(img)
+                if isinstance(comentario, str) and comentario.strip():
+                    foto['comentario'] = comentario.strip()
+                fotos.append(foto)
+        return fotos
 
     def create_custom_qr(self, url_for_qr, name_qr, form_id, img_field_id):
         lkf_qr = generar_qr.LKF_QR(self.settings)
