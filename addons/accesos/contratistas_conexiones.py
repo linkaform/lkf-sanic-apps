@@ -14,13 +14,16 @@
    sus credenciales, cifradas. El contratista guarda su Conexión Aceptada y le
    pide los contratos que ya existían.
 
-Las API keys viajan solo entre servidores, cifradas con una llave sacada del
-token de la invitación (lo conocen las dos cuentas y nadie más; así no quedan
-en claro en los logs del runner). Guardadas, cada cuenta las cifra con su
+Las API keys viajan solo entre servidores, cifradas con una llave X25519
+efímera (ECDH): el cliente publica su llave pública en ver_invitacion (privada
+derivada de su APIKEY + el hash del token, así no se guarda), el contratista
+manda la suya en el canje. Por el runner solo pasan llaves públicas y texto
+cifrado; aunque registre petición y respuesta, no se pueden leer. Guardadas, cada cuenta las cifra con su
 propia APIKEY (`sync_guardar_api_key`): no hay llave compartida que configurar. Los usuarios de relación se crean al
 aceptar; si algo falla a medias se puede reintentar: el alta reusa el usuario
 por nombre (`sync-<cuenta remota>-<folio de la relación>`).
 """
+import base64
 import hashlib
 import json
 import os
@@ -46,6 +49,21 @@ def _usuario(cuenta, folio):
     """Usuario de relación: LinkaForm solo acepta minúsculas, números, @ + . - (< 75)."""
     import re
     return re.sub(r"[^a-z0-9@+.\-]", "-", f"sync-{cuenta}-{folio}".lower())[:74]
+
+
+def _x25519_publica(priv):
+    from cryptography.hazmat.primitives import serialization
+
+    crudo = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return base64.urlsafe_b64encode(crudo).decode()
+
+
+def _x25519_secreto(priv, publica_b64):
+    """Secreto compartido (hex) con la llave pública de la otra cuenta."""
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
+
+    pub = X25519PublicKey.from_public_bytes(base64.urlsafe_b64decode(str(publica_b64)))
+    return hashlib.sha256(priv.exchange(pub)).hexdigest()
 
 
 def _ahora():
@@ -204,23 +222,33 @@ class ConexionesMixin:
             self._cnx_error("La invitación venció. Pide al cliente una liga nueva.", 410)
         return rec
 
+    def _cnx_privada(self, token_hash):
+        """Llave X25519 del cliente para esta invitación: se recalcula, no se guarda."""
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+        semilla = f"clave10-cnx-ecdh:{self.settings.config.get('APIKEY')}:{token_hash}"
+        return X25519PrivateKey.from_private_bytes(hashlib.sha256(semilla.encode()).digest())
+
     def ver_invitacion(self, conexion_id, token):
         """Pública (con token): lo que el contratista necesita para decidir."""
         fr = self.ctr_f["relaciones_entre_empresas"]
+        fx = self.ctr_f["conexiones_entre_cuentas"]
         a = self._cnx_invitacion(conexion_id, token).get("answers") or {}
-        rel = self._ctr_get(self.RELACIONES_FORM, a.get(self.ctr_f["conexiones_entre_cuentas"]["relacion_id"]))
+        rel = self._ctr_get(self.RELACIONES_FORM, a.get(fx["relacion_id"]))
         ra = (rel or {}).get("answers") or {}
         return {"cuenta": self.sync_mi_cuenta(), "relacion_id": str((rel or {}).get("_id") or ""),
                 "relacion_folio": ra.get(fr["folio"]) or "", "cliente": ra.get(fr["cliente"]) or "",
-                "contratista": ra.get(fr["contratista"]) or ""}
+                "contratista": ra.get(fr["contratista"]) or "",
+                "llave": _x25519_publica(self._cnx_privada(a.get(fx["token_hash"])))}
 
-    def canjear_invitacion(self, conexion_id, token, credenciales):
+    def canjear_invitacion(self, conexion_id, token, credenciales, llave):
         """Pública (con token). El contratista manda su usuario de relación; se
         entra con él para saber de qué cuenta es. Regresa el nuestro."""
         fx, fr, fe = (self.ctr_f[k] for k in ("conexiones_entre_cuentas", "relaciones_entre_empresas", "empresas"))
         rec = self._cnx_invitacion(conexion_id, token)
         try:
-            cred = json.loads(sync_descifrar(credenciales, token, "canje"))
+            secreto = _x25519_secreto(self._cnx_privada((rec.get("answers") or {}).get(fx["token_hash"])), llave)
+            cred = json.loads(sync_descifrar(credenciales, secreto, "canje"))
         except (SyncError, ValueError, TypeError):
             self._cnx_error("Las credenciales de la invitación no son válidas.", 400)
         r = requests.post(f"{self._cnx_api()}/user_admin/login/",
@@ -253,7 +281,7 @@ class ConexionesMixin:
         if emp and not previa:
             yo.upsert(self.EMPRESAS_FORM, str(emp["_id"]), {**emp["answers"], fe["cuenta_id"]: cuenta}, "canjear_invitacion")
         return {"cuenta": self.sync_mi_cuenta(), "relacion_id": str(rel["_id"]), "relacion": a.get(fx["relacion"]),
-                "credenciales": sync_cifrar(json.dumps({"username": username, "api_key": api_key}), token, "canje")}
+                "credenciales": sync_cifrar(json.dumps({"username": username, "api_key": api_key}), secreto, "canje")}
 
     def _sync_in_pedir_contratos(self, yo, relacion_id, p):
         """El contratista recién conectado pide los contratos que ya existían."""
@@ -293,7 +321,7 @@ class ConexionesMixin:
         previa = self._cnx_de_relacion(inv.get("relacion_id")) if getattr(self, "CONEXIONES_FORM", None) else None
         fx = self.ctr_f["conexiones_entre_cuentas"]
         ya = bool(previa) and label(ESTADOS_CONEXION, (previa.get("answers") or {}).get(fx["estado"])) == "Aceptada"
-        return {**inv, "ya_conectada": ya}
+        return {**{k: v for k, v in inv.items() if k != "llave"}, "ya_conectada": ya}
 
     def aceptar_conexion(self, cuenta, conexion_id, token):
         """El contratista acepta la invitación desde SU cuenta."""
@@ -307,8 +335,14 @@ class ConexionesMixin:
             self._cnx_error("Solo un usuario de la empresa de esta cuenta puede aceptar la conexión.", 403)
         inv = self._cnx_llamar_publico(cuenta, "ver_invitacion", {"conexion_id": conexion_id, "token": token}) or {}
         relacion_id = str(inv.get("relacion_id") or "")
-        if not relacion_id:
-            self._cnx_error("La invitación no trae la relación.", 502)
+        if not relacion_id or not inv.get("llave"):
+            self._cnx_error("La invitación no trae la relación o la llave de la cuenta del cliente.", 502)
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+        mia = X25519PrivateKey.generate()
+        try:
+            secreto = _x25519_secreto(mia, inv["llave"])
+        except (ValueError, TypeError):
+            self._cnx_error("La llave de la cuenta del cliente no es válida.", 502)
         previa = self._cnx_de_relacion(relacion_id)
         if previa and label(ESTADOS_CONEXION, (previa.get("answers") or {}).get(fx["estado"])) == "Aceptada":
             self._cnx_error("Ya estás conectado con esta cuenta.", 409)
@@ -316,10 +350,10 @@ class ConexionesMixin:
         username = _usuario(cuenta, inv.get('relacion_folio') or relacion_id[-6:])
         user_id, api_key = self.cnx_alta_usuario(username, f"Sync cuenta {cuenta} · {inv.get('cliente') or ''}")
         res = self._cnx_llamar_publico(cuenta, "canjear_invitacion", {
-            "conexion_id": conexion_id, "token": token,
-            "credenciales": sync_cifrar(json.dumps({"username": username, "api_key": api_key}), token, "canje")}) or {}
+            "conexion_id": conexion_id, "token": token, "llave": _x25519_publica(mia),
+            "credenciales": sync_cifrar(json.dumps({"username": username, "api_key": api_key}), secreto, "canje")}) or {}
         try:
-            cred = json.loads(sync_descifrar(res.get("credenciales"), token, "canje"))
+            cred = json.loads(sync_descifrar(res.get("credenciales"), secreto, "canje"))
         except (SyncError, ValueError, TypeError):
             self._cnx_error("La cuenta del cliente respondió sin credenciales válidas.", 502)
 
