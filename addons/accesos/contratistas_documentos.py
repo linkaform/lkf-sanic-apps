@@ -274,6 +274,21 @@ class DocumentosMixin:
                 f["version_estatus"]: opt("Por revisar"), f["version_subido_por"]: self._ctr_autor(),
                 f["version_fecha"]: self._doc_ahora()}
 
+    def _doc_mismo_destino(self, a, d):
+        """Una versión nueva no cambia de requerimiento ni de periodo: si no, el
+        documento sale de la fila que cubría y la deja sin archivo."""
+        f = self.ctr_f["documentos_de_cumplimiento"]
+        folio = a.get(f["folio"]) or "el documento"
+        req_doc, req_in = str(a.get(f["requerimiento_id"]) or ""), str(d.get("requerimiento_id") or "")
+        if req_doc and req_in and req_doc != req_in:
+            self._doc_error(f"Ese archivo ya es {folio} ({a.get(f['requerimiento']) or 'otro requerimiento'}). "
+                            "Para este requerimiento súbelo como documento nuevo.", 409)
+        p = d.get("periodo") if isinstance(d.get("periodo"), dict) else {}
+        per_doc, per_in = str(a.get(f["periodo_clave"]) or ""), str(p.get("clave") or "")
+        if per_doc and per_in and per_doc != per_in:
+            self._doc_error(f"Ese archivo ya es {folio} del periodo {per_doc}. "
+                            f"Para el periodo {per_in} súbelo como documento nuevo.", 409)
+
     def upload_documento(self, documento):
         """Alta, o versión nueva si trae reemplaza_id (Reemplazar)."""
         self._doc_requiere_forma()
@@ -289,6 +304,7 @@ class DocumentosMixin:
             a = dict(rec.get("answers") or {})
             if str(a.get(f["dueno_empresa_id"]) or "") != mi_empresa:
                 self._doc_error("Solo el dueño del documento puede reemplazarlo.", 403)
+            self._doc_mismo_destino(a, d)
             versiones = list(a.get(f["versiones"]) or [])
             a[f["versiones"]] = versiones + [self._doc_version(len(versiones) + 1, archivo)]
             a[f["archivo"]] = archivo
