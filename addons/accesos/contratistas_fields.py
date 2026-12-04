@@ -419,6 +419,9 @@ CONTRATISTAS_FIELDS = {
         'usuario_entrante': '99e2f8529bf529f035fefd01',
         'usuario_saliente': '70d9e5440a3a47bb10bb3759',
         'api_key_saliente': '1b166d72e77fa8aeadcd850e',
+        'email_invitado': '94b4a2ebeae7e3cfe00e423f',
+        'token_hash': 'f3496ba46cb7560fad52d0b9',
+        'token_vence': '8ca37bf0eb03c91d61e07d79',
     },
     'empleados': {
         'empresa_id': '7fc28a60ba83bb4750c184ac',
