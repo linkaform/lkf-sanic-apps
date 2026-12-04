@@ -2,29 +2,55 @@
 """Sincronización entre cuentas de Contratistas (cliente <-> contratista).
 
 Diseño de la junta del 2026-12-03: el mismo registro vive en la cuenta del
-cliente y en la del contratista con el MISMO ObjectID, y se escribe directo
-por ese id en la otra cuenta con su API key (no conexiones de LinkaForm).
+cliente y en la del contratista con el MISMO ObjectID.
 
-Comprobado contra la API (pruebas del paso 0):
-- POST a form_answer con "id" crea el registro con ese ObjectID ("_id" se
-  ignora). Repetir el id responde 400 code 8 "El id del registro no es
-  único"; ahí se actualiza con PATCH. Así repetir una escritura no duplica.
-- Leer un registro por id pide el JWT del login; con el header ApiKey
-  responde 440.
+Cada cuenta escribe SOLO en su BD. Para cambiar algo en la otra cuenta se le
+pide: se corre su script `sync_sdk.py` con el usuario de relación que esa
+cuenta creó para nosotros (forma Conexiones). Allá Sanic recibe el JWT de ese
+usuario, busca su Conexión Aceptada, valida que el registro sea de esa
+relación y escribe con la API key de su propia cuenta (`sync_yo`).
 
-`SyncRemoto` arma su propia configuración del SDK: la global
-(linkaform_api.settings.config, JWTAwareConfig) resuelve JWT_KEY contra el
-JWT de la request en curso, y escribiría en la otra cuenta con la identidad
-del usuario que llamó.
+Probado contra la API (pruebas del paso 0 y del 12-04):
+- POST a form_answer con "id" crea el registro con ese ObjectID; repetirlo
+  responde 400 code 8 y ahí se actualiza con PATCH (upsert).
+- Un usuario sin el script compartido recibe 401 del runner; compartido con
+  `can_read_item`, lo corre y el script recibe su JWT (user_id, parent_id).
+- Sanic lee Mongo directo: los permisos por registro de LinkaForm no aplican,
+  así que el aislamiento lo hace este módulo (`sync_recibir`).
+
+Conexión por relación, en cada cuenta: rol_local (Cliente / Contratista),
+cuenta_remota, usuario_entrante_id (quien nos llama), usuario_saliente +
+api_key_saliente cifrada (con quien llamamos). Cifrado: Fernet con la llave
+de la variable de entorno LKF_SYNC_KEY.
+
+Pruebas locales: LKF_SYNC_RUN_URLS = {"<cuenta>": "<url scripts/run del
+miniback de esa cuenta>"} manda la llamada por nombre de script en vez de
+script_id.
 """
+import base64
+import hashlib
+import json
+import os
+
+import requests
+from bson import ObjectId
 from linkaform_api import lkf_models, utils
 
 AMBITOS_DOC = ["Empresa", "Persona", "Equipo"]
+ROLES = ["Cliente", "Contratista"]
+ESTADOS_CONEXION = ["Invitada", "Aceptada", "Suspendida"]
+SCRIPT_SYNC = "sync_sdk.py"
 
 
 def label(opciones, valor):
     from .contratistas_contratos import label as _label
     return _label(opciones, valor)
+
+
+def _opt(texto):
+    from .contratistas_contratos import opt
+    return opt(texto)
+
 
 PROPS = {
     "device_properties": {
@@ -37,7 +63,7 @@ PROPS = {
 
 ID_NO_UNICO = 8
 
-# Datos de identidad y conexión que nunca se heredan de la cuenta local.
+# Datos de identidad y conexión que nunca se heredan de la config global.
 _PROPIOS = (
     "USERNAME", "APIKEY", "API_KEY", "PASS", "JWT_KEY", "APIKEY_JWT_KEY",
     "USER_ID", "ACCOUNT_ID", "USER", "MONGODB_USER", "MONGODB_PASSWORD",
@@ -51,6 +77,32 @@ class SyncError(Exception):
         self.res = res
 
 
+# ------------------------------------------------------------------ cifrado
+
+def _fernet():
+    from cryptography.fernet import Fernet
+
+    clave = os.environ.get("LKF_SYNC_KEY")
+    if not clave:
+        raise SyncError("Falta LKF_SYNC_KEY para cifrar las credenciales de las conexiones.")
+    return Fernet(base64.urlsafe_b64encode(hashlib.sha256(clave.encode()).digest()))
+
+
+def sync_cifrar(texto):
+    return _fernet().encrypt(str(texto).encode()).decode()
+
+
+def sync_descifrar(texto):
+    from cryptography.fernet import InvalidToken
+
+    try:
+        return _fernet().decrypt(str(texto).encode()).decode()
+    except InvalidToken:
+        raise SyncError("La API key de la conexión no se pudo descifrar (¿cambió LKF_SYNC_KEY?).")
+
+
+# ---------------------------------------------------------- escribir en mi BD
+
 class _Settings:
     """settings con config propio; lo demás (MONGODB_URI, etc.) del original."""
 
@@ -63,7 +115,10 @@ class _Settings:
 
 
 class SyncRemoto:
-    """Lee y escribe registros en otra cuenta de LinkaForm con su API key."""
+    """SDK con una identidad fija (usuario + API key), no la del JWT de la
+    request: la config global (JWTAwareConfig) resuelve JWT_KEY contra el JWT en
+    curso y escribiría como el usuario que llamó. Se usa para que la cuenta
+    escriba en su propia BD lo que le pidió la otra (`sync_yo`)."""
 
     def __init__(self, base_settings, username, api_key):
         config = {k: v for k, v in dict(base_settings.config).items() if k not in _PROPIOS}
@@ -78,7 +133,7 @@ class SyncRemoto:
         self.api = utils.Cache(self.settings)
         user = self.api.get_jwt(api_key=api_key, get_user=True)
         if not isinstance(user, dict) or not user.get("jwt"):
-            raise SyncError(f"No se pudo entrar a la cuenta remota con {username}", user)
+            raise SyncError(f"No se pudo entrar a la cuenta con {username}", user)
         account_id = user["user"]["parent_info"]["id"]
         config.update({
             "JWT_KEY": user["jwt"],
@@ -91,13 +146,6 @@ class SyncRemoto:
         self.account_id = account_id
         self.lkm = lkf_models.LKFModules(self.settings, lkf_api=self.api)
 
-    def form_id(self, form_name):
-        """Id de la forma en la cuenta remota (cambia de cuenta a cuenta)."""
-        fid = self.lkm.form_id(form_name, "id")
-        if not fid:
-            raise SyncError(f"La cuenta {self.account_id} no tiene instalada la forma {form_name}")
-        return fid
-
     def _metadata(self, form_id, answers, accion):
         md = self.api.get_metadata(form_id=form_id)
         props = {"device_properties": {**PROPS["device_properties"], "Action": accion}}
@@ -105,11 +153,8 @@ class SyncRemoto:
         return md
 
     def upsert(self, form_id, record_id, answers, accion="sync"):
-        """Crea el registro con ese ObjectID o, si ya existe, lo reemplaza.
-
-        patch_record no mergea: `answers` debe ir completo.
-        Regresa "creado" o "actualizado".
-        """
+        """Crea el registro con ese ObjectID o, si ya existe, lo reemplaza
+        (patch_record no mergea: `answers` va completo)."""
         record_id = str(record_id)
         md = self._metadata(form_id, answers, accion)
         md["id"] = record_id
@@ -123,246 +168,144 @@ class SyncRemoto:
             raise SyncError(f"No se pudo actualizar {record_id} en la cuenta {self.account_id}", res)
         return "actualizado"
 
-    def get(self, record_id):
-        """Registro por ObjectID, o None si no existe en la cuenta remota."""
-        url = self.api.api_url.form["set_form_answer"]["url"] + f"{record_id}/"
-        res = self.api.network.dispatch(url=url, method="GET", use_jwt=True)
-        if res.get("status_code") == 404:
-            return None
-        if res.get("status_code") != 200:
-            raise SyncError(f"No se pudo leer {record_id} de la cuenta {self.account_id}", res)
-        return res.get("json")
+    def borrar(self, record_ids):
+        ids = [str(i) for i in record_ids]
+        if ids:
+            self.api.patch_record_list({"deleted_objects": [f"/api/infosync/form_answer/{i}/" for i in ids]})
 
 
-# --------------------------------------------------------------- contratos
-#
-# Paso 2 (contrato entre cuentas). La empresa contratista de la cuenta del
-# cliente lleva en `cuenta_id` el número de cuenta de Clave10 del contratista.
-# Al crear el contrato se copian a esa cuenta, con el MISMO ObjectID, la
-# empresa del cliente, la relación y el contrato, este en Pendiente. Las
-# referencias a la empresa contratista se cambian por la empresa propia de la
-# cuenta del contratista (allá es otro registro). Servicios, perfiles,
-# ubicaciones y empleados viajan con su id de la cuenta del cliente: solo
-# sirven por el nombre hasta que se sincronicen (paso 3).
+# ------------------------------------------------------ pedirle a la otra cuenta
 
-# TEMPORAL: mientras no exista la forma Conexiones, la API key de la otra
-# cuenta sale de accounts.ini (solo en local).
-ACCOUNTS_INI = (
-    "/srv/lkf-sanic-app/secrets/accounts.ini",
-    "/srv/addons/secrets/accounts.ini",
-)
+class LlamadaRemota:
+    """Corre una operación de `sync_sdk.py` en la otra cuenta con el usuario
+    saliente de la Conexión."""
+
+    def __init__(self, base_settings, cuenta, username, api_key):
+        c = base_settings.config
+        self.cuenta = str(cuenta)
+        self.username = username
+        self.api_key = api_key
+        self.base = f"{c.get('PROTOCOL') or 'https'}://{c.get('HOST') or 'app.linkaform.com'}/api"
+        self._jwt = None
+        self._user_id = None
+        self._script_id = None
+
+    def _login(self):
+        if not self._jwt:
+            r = requests.post(f"{self.base}/infosync/user_admin/login/",
+                              json={"username": self.username, "api_key": self.api_key}, timeout=60)
+            j = r.json() if r.content else {}
+            if r.status_code != 200 or not j.get("jwt"):
+                raise SyncError(f"La cuenta {self.cuenta} no dejó entrar al usuario {self.username} "
+                                f"(HTTP {r.status_code}, code {j.get('code')})")
+            self._jwt = j["jwt"]
+            self._user_id = ((j.get("user") or {}).get("id"))
+        return self._jwt
+
+    def _id_del_script(self):
+        """script_id de sync_sdk.py en la otra cuenta (el runner de prod corre por
+        id). Solo aparece si allá nos lo compartieron."""
+        if not self._script_id:
+            jwt = self._login()
+            r = requests.get(f"{self.base}/infosync/user_admin/{self._user_id}/scripts/?limit=0",
+                             headers={"Authorization": f"Bearer {jwt}"}, timeout=60)
+            for o in (r.json() if r.status_code == 200 else {}).get("objects", []):
+                if o.get("name") == SCRIPT_SYNC:
+                    self._script_id = o.get("id")
+            if not self._script_id:
+                raise SyncError(f"La cuenta {self.cuenta} no tiene {SCRIPT_SYNC} compartido con {self.username}")
+        return self._script_id
+
+    def llamar(self, op, payload):
+        jwt = self._login()
+        locales = json.loads(os.environ.get("LKF_SYNC_RUN_URLS") or "{}")
+        if locales.get(self.cuenta):
+            url, body = locales[self.cuenta], {"script_name": SCRIPT_SYNC}
+        else:
+            url, body = f"{self.base}/infosync/scripts/run/", {"script_id": self._id_del_script()}
+        body.update({"option": op, **payload})
+        r = requests.post(url, json=body, headers={"Authorization": f"Bearer {jwt}"}, timeout=180)
+        try:
+            j = r.json()
+        except ValueError:
+            j = {}
+        if r.status_code >= 400 or not j.get("success", True) or j.get("error"):
+            detalle = j.get("error") or j.get("exception") or r.text[:300]
+            raise SyncError(f"La cuenta {self.cuenta} rechazó {op}: {str(detalle)[:400]}", j)
+        return ((j.get("response") or {}).get("data")) if "response" in j else j.get("data")
 
 
-def _credenciales(cuenta_id):
-    import configparser
-    import os
-
-    rutas = [os.environ["LKF_SYNC_ACCOUNTS_INI"]] if os.environ.get("LKF_SYNC_ACCOUNTS_INI") else ACCOUNTS_INI
-    for ruta in rutas:
-        if not os.path.exists(ruta):
-            continue
-        cat = configparser.ConfigParser(interpolation=None)
-        cat.read(ruta)
-        for sec in cat.sections():
-            if cat.get(sec, "account_id", fallback="") == str(cuenta_id):
-                return cat.get(sec, "username"), cat.get(sec, "apikey")
-    raise SyncError(f"No hay credenciales para la cuenta {cuenta_id}")
-
-
-def _opt(label):
-    from .contratistas_contratos import opt
-    return opt(label)
-
+# ---------------------------------------------------------------------- mixin
 
 class SyncContratosMixin:
     """Se mezcla en Accesos junto con ContratosMixin (usa sus helpers _ctr_*)."""
 
+    # ------------------------------------------------------------ conexiones
+
     def sync_mi_cuenta(self):
-        """Cuenta a la que está ligado este servicio. Primero la config: dentro de
-        una request, self.user es el usuario del JWT aunque el servicio sea el de
-        la otra cuenta (sync_servicio)."""
         u = self.user or {}
         return str(self.settings.config.get("ACCOUNT_ID") or u.get("parent_id") or "")
 
-    def sync_remoto(self, cuenta_id):
-        cache = self.__dict__.setdefault("_sync_remotos", {})
-        cuenta_id = str(cuenta_id)
-        if cuenta_id not in cache:
-            username, api_key = _credenciales(cuenta_id)
-            remoto = SyncRemoto(self.settings, username, api_key)
-            if str(remoto.account_id) != cuenta_id:
-                raise SyncError(f"Las credenciales de la cuenta {cuenta_id} son de la {remoto.account_id}")
-            cache[cuenta_id] = remoto
-        return cache[cuenta_id]
-
-    def sync_servicio(self, cuenta_id):
-        """Este mismo servicio, pero sobre la cuenta `cuenta_id`: para correr ahí
-        la lógica de contratos (estatus, historial, cumplimiento) con sus datos."""
-        cache = self.__dict__.setdefault("_sync_servicios", {})
-        cuenta_id = str(cuenta_id)
-        if cuenta_id not in cache:
-            cache[cuenta_id] = type(self)(self.sync_remoto(cuenta_id).settings)
-        return cache[cuenta_id]
+    def sync_conexion(self, relacion_id, rol=None):
+        """Conexión Aceptada de la relación (answers + _id), o None. `rol` = el
+        rol de ESTA cuenta en la relación."""
+        if not (relacion_id and getattr(self, "CONEXIONES_FORM", None)):
+            return None
+        fx = self.ctr_f["conexiones_entre_cuentas"]
+        match = {f"answers.{fx['relacion_id']}": str(relacion_id),
+                 f"answers.{fx['estado']}": _opt("Aceptada")}
+        if rol:
+            match[f"answers.{fx['rol_local']}"] = _opt(rol)
+        return self._ctr_find(self.CONEXIONES_FORM, match, one=True)
 
     def sync_es_espejo(self, contrato_answers):
-        """True si el contrato llegó de la cuenta del cliente (esta es la del
+        """True si el contrato llegó de la cuenta del cliente (ésta es la del
         contratista): ahí manda el cliente."""
         fc = self.ctr_f["contratos_de_servicio"]
-        return bool(self.sync_cuenta_de_empresa((contrato_answers or {}).get(fc["cliente_id"])))
+        return bool(self.sync_conexion((contrato_answers or {}).get(fc["relacion_id"]), "Contratista"))
 
-    def sync_cuenta_de_empresa(self, empresa_id):
-        """Cuenta de Clave10 de una empresa, o None si no usa Clave10 o es esta cuenta."""
-        rec = self._ctr_get(self.EMPRESAS_FORM, empresa_id) if empresa_id else None
-        cuenta = str(((rec or {}).get("answers") or {}).get(self.ctr_f["empresas"]["cuenta_id"]) or "").strip()
-        return cuenta if cuenta and cuenta != self.sync_mi_cuenta() else None
+    def sync_llamar(self, conexion, op, payload):
+        fx = self.ctr_f["conexiones_entre_cuentas"]
+        a = conexion.get("answers") or {}
+        cache = self.__dict__.setdefault("_sync_llamadas", {})
+        key = str(conexion["_id"])
+        if key not in cache:
+            cache[key] = LlamadaRemota(self.settings, a.get(fx["cuenta_remota"]), a.get(fx["usuario_saliente"]),
+                                       sync_descifrar(a.get(fx["api_key_saliente"])))
+        return cache[key].llamar(op, {"relacion_id": a.get(fx["relacion_id"]), **payload})
 
-    def _sync_empresa_propia_remota(self, remoto):
-        f = self.ctr_f["empresas"]
-        cr = remoto.lkm.get_db_cr(collection="form_answer")
-        rec = cr.find_one({
-            "form_id": remoto.form_id("empresas"),
-            "deleted_at": {"$exists": False},
-            f"answers.{f['es_propia']}": _opt("Sí"),
-        }, {"answers": 1})
-        if not rec:
-            raise SyncError(f"La cuenta {remoto.account_id} no tiene empresa propia registrada")
-        return rec
+    def sync_yo_remoto(self):
+        """SDK de ESTA cuenta con su API key (no con el JWT de quien llamó)."""
+        if "_sync_yo_remoto" not in self.__dict__:
+            c = self.settings.config
+            self.__dict__["_sync_yo_remoto"] = SyncRemoto(self.settings, c.get("USERNAME"), c.get("APIKEY"))
+        return self.__dict__["_sync_yo_remoto"]
+
+    def sync_yo(self):
+        """Este servicio escribiendo como la cuenta: para correr aquí la lógica de
+        contratos y documentos que pidió la otra cuenta."""
+        if "_sync_yo" not in self.__dict__:
+            self.__dict__["_sync_yo"] = type(self)(self.sync_yo_remoto().settings)
+        return self.__dict__["_sync_yo"]
+
+    # --------------------------------------------------- lado que pide (salida)
 
     def sync_contrato_a_contratista(self, contrato_id):
-        """Copia el contrato (Pendiente), su relación y la empresa del cliente a la
-        cuenta del contratista. Regresa la cuenta destino o None si no aplica."""
-        fc, fr, fe = (self.ctr_f[k] for k in ("contratos_de_servicio", "relaciones_entre_empresas", "empresas"))
+        """Manda el contrato (con su relación y la empresa del cliente) a la
+        cuenta del contratista, donde nace Pendiente. Regresa la cuenta o None."""
+        fc = self.ctr_f["contratos_de_servicio"]
         contrato = self._ctr_get(self.CONTRATOS_FORM, contrato_id)
-        a = dict(contrato.get("answers") or {})
-        cuenta = self.sync_cuenta_de_empresa(a.get(fc["contratista_id"]))
-        if not cuenta:
+        a = contrato.get("answers") or {}
+        con = self.sync_conexion(a.get(fc["relacion_id"]), "Cliente")
+        if not con:
             return None
-        remoto = self.sync_remoto(cuenta)
-        propia_remota = self._sync_empresa_propia_remota(remoto)
-        contratista_id = str(propia_remota["_id"])
-        contratista = (propia_remota.get("answers") or {}).get(fe["razon_social"]) or a.get(fc["contratista"])
-
-        cliente = self._ctr_get(self.EMPRESAS_FORM, a.get(fc["cliente_id"]))
-        ce = dict(cliente.get("answers") or {})
-        ce[fe["es_propia"]] = _opt("No")
-        ce[fe["cuenta_id"]] = self.sync_mi_cuenta()
-        remoto.upsert(remoto.form_id("empresas"), cliente["_id"], ce, "sync_empresa_cliente")
-
         relacion = self._ctr_get(self.RELACIONES_FORM, a.get(fc["relacion_id"]))
-        ra = dict(relacion.get("answers") or {})
-        ra[fr["contratista_id"]], ra[fr["contratista"]] = contratista_id, contratista
-        remoto.upsert(remoto.form_id("relaciones_entre_empresas"), relacion["_id"], ra, "sync_relacion")
-
-        a[fc["contratista_id"]], a[fc["contratista"]] = contratista_id, contratista
-        a[fc["relacion"]] = f"{a.get(fc['cliente'])} → {contratista}"
-        a[fc["estatus_manual"]] = _opt("Pendiente")
-        a[fc["estatus"]] = _opt("Pendiente")
-        remoto.upsert(remoto.form_id("contratos_de_servicio"), contrato["_id"], a, "sync_contrato")
-        # Al crear, el motor corrió antes de que existiera allá: se mandan ahora.
-        self.sync_cumplimiento_a_contratista(contrato["_id"])
-        return cuenta
-
-    # ------------------------------------------------------------ documentos
-    #
-    # Paso 3b. El documento es del contratista y vive en su cuenta; se copia, con
-    # el MISMO ObjectID, a la cuenta de cada cliente con quien se comparte para que
-    # su motor lo vea (fila "Por revisar") y lo revise. La decisión del cliente
-    # (aprobaciones) regresa igual. Lo único que cambia de cuenta a cuenta es la
-    # empresa dueña: en la del cliente es la empresa contratista que él dio de alta.
-    # Solo documentos de empresa: empleados y equipos son otros registros en cada
-    # cuenta.
-
-    def _sync_doc_destinos(self, a):
-        """[(cuenta, dueño_id_allá, dueño_nombre_allá, cliente_id)] a donde va el
-        documento. cliente_id = a quién recalcularle allá (None: allá es espejo)."""
-        f = self.ctr_f["documentos_de_cumplimiento"]
-        fr = self.ctr_f["relaciones_entre_empresas"]
-        if label(AMBITOS_DOC, a.get(f["dueno_tipo"])) not in (None, "Empresa"):
-            return []
-        duena = str(a.get(f["dueno_empresa_id"]) or "")
-        cuenta_duena = self.sync_cuenta_de_empresa(duena)
-        if cuenta_duena:
-            # Soy el cliente: regresa a la cuenta del contratista, a su empresa propia.
-            propia = self._sync_empresa_propia_remota(self.sync_remoto(cuenta_duena))
-            nombre = (propia.get("answers") or {}).get(self.ctr_f["empresas"]["razon_social"]) or ""
-            return [(cuenta_duena, str(propia["_id"]), nombre, None)]
-        destinos = []
-        for x in a.get(f["compartido_con"]) or []:
-            cliente_id = str(x.get(f["compartido_con_id"]) or "")
-            cuenta = self.sync_cuenta_de_empresa(cliente_id)
-            if not cuenta:
-                continue
-            # La relación tiene el mismo id en las dos cuentas; allá dice quién soy.
-            rel = self._ctr_find(self.RELACIONES_FORM, {f"answers.{fr['cliente_id']}": cliente_id,
-                                                        f"answers.{fr['contratista_id']}": duena}, one=True)
-            otro = self.sync_servicio(cuenta)
-            rel_alla = otro._ctr_get(otro.RELACIONES_FORM, str(rel["_id"])) if rel else None
-            if not rel_alla:
-                continue
-            ra = rel_alla.get("answers") or {}
-            destinos.append((cuenta, str(ra.get(fr["contratista_id"]) or ""), ra.get(fr["contratista"]) or "", cliente_id))
-        return destinos
-
-    def sync_documento(self, documento_id, borrado=None):
-        """Deja el documento igual en las otras cuentas (o lo borra allá si
-        `borrado` trae sus answers) y recalcula al cliente."""
-        f = self.ctr_f["documentos_de_cumplimiento"]
-        if borrado is not None:
-            a = borrado
-        else:
-            rec = self._ctr_get(self.DOCUMENTOS_FORM, documento_id)
-            if not rec:
-                return []
-            a = rec.get("answers") or {}
-        hechos = []
-        for cuenta, dueno_id, dueno, cliente_id in self._sync_doc_destinos(a):
-            otro = self.sync_servicio(cuenta)
-            if borrado is not None:
-                if otro._ctr_get(otro.DOCUMENTOS_FORM, documento_id):
-                    otro.lkf_api.patch_record_list({"deleted_objects": [f"/api/infosync/form_answer/{documento_id}/"]})
-                accion = "borrado"
-            else:
-                x = {**a, f["dueno_empresa_id"]: dueno_id, f["dueno_empresa"]: dueno}
-                accion = self.sync_remoto(cuenta).upsert(otro.DOCUMENTOS_FORM, documento_id, x, "sync_documento")
-            if cliente_id:
-                # Su motor pone la fila en Por revisar (o la regresa) y la manda acá.
-                otro._doc_recalcular(dueno_id, {cliente_id})
-            hechos.append({"cuenta": cuenta, "accion": accion})
-        return hechos
-
-    def _sync_documento_seguro(self, documento_id, borrado=None):
-        try:
-            return self.sync_documento(documento_id, borrado)
-        except Exception as e:  # noqa: BLE001
-            print(f"[sync] documento {documento_id} no se pudo mandar: {e}")
-            return [{"error": str(e)[:300]}]
-
-    def upload_documento(self, documento):
-        out = super().upload_documento(documento)
-        self._sync_documento_seguro(str(out.get("id")))
-        return out
-
-    def review_documento(self, documento_id, decision, motivo=""):
-        out = super().review_documento(documento_id, decision, motivo)
-        self._sync_documento_seguro(str(documento_id))
-        return out
-
-    def comment_documento(self, documento_id, texto):
-        out = super().comment_documento(documento_id, texto)
-        self._sync_documento_seguro(str(documento_id))
-        return out
-
-    def update_compartido_documento(self, documento_id, compartido_con):
-        out = super().update_compartido_documento(documento_id, compartido_con)
-        self._sync_documento_seguro(str(documento_id))
-        return out
-
-    def delete_documento(self, documento_id):
-        rec = self._ctr_get(self.DOCUMENTOS_FORM, documento_id) if self.DOCUMENTOS_FORM else None
-        out = super().delete_documento(documento_id)
-        if rec:
-            self._sync_documento_seguro(str(documento_id), borrado=rec.get("answers") or {})
-        return out
+        cliente = self._ctr_get(self.EMPRESAS_FORM, a.get(fc["cliente_id"]))
+        reg = lambda r: {"id": str(r["_id"]), "answers": r.get("answers") or {}}  # noqa: E731
+        self.sync_llamar(con, "contrato", {"contrato": reg(contrato), "relacion": reg(relacion),
+                                           "empresa_cliente": reg(cliente)})
+        self.sync_cumplimiento_a_contratista(contrato_id)
+        return (con.get("answers") or {}).get(self.ctr_f["conexiones_entre_cuentas"]["cuenta_remota"])
 
     # Lo que el cliente manda del contrato además de las filas.
     _SYNC_CAMPOS_CONTRATO = ("estatus", "cumplimiento_pct", "cumplimiento_contrato_pct",
@@ -377,51 +320,27 @@ class SyncContratosMixin:
             return {"error": str(e)[:300]}
 
     def sync_cumplimiento_a_contratista(self, contrato_id):
-        """Paso 3a: deja en la cuenta del contratista las filas de cumplimiento del
-        contrato (mismo ObjectID, empresa = su empresa propia), su estatus y sus %.
-        Solo escribe lo que cambió. None si el contratista no tiene cuenta o el
-        contrato aún no está allá."""
+        """Manda las filas de cumplimiento del contrato, su estatus y sus %."""
         fc = self.ctr_f["contratos_de_servicio"]
         fcu = self.ctr_f["cumplimiento_de_requerimientos"]
         contrato = self._ctr_get(self.CONTRATOS_FORM, contrato_id)
         if not contrato:
             return None
         a = contrato.get("answers") or {}
-        cuenta = self.sync_cuenta_de_empresa(a.get(fc["contratista_id"]))
-        if not cuenta:
+        con = self.sync_conexion(a.get(fc["relacion_id"]), "Cliente")
+        if not con:
             return None
-        otro = self.sync_servicio(cuenta)
-        alla = otro._ctr_get(otro.CONTRATOS_FORM, contrato_id)
-        if not alla:
-            return None
-        aa = alla.get("answers") or {}
-        empresa_id, empresa = aa.get(fc["contratista_id"]), aa.get(fc["contratista"])
-
-        filtro = {f"answers.{fcu['contrato_id']}": str(contrato_id)}
-        aqui = {str(r["_id"]): r for r in self._ctr_find(self.CUMPLIMIENTO_FORM, filtro)}
-        alla_filas = {str(r["_id"]): r for r in otro._ctr_find(otro.CUMPLIMIENTO_FORM, filtro)}
-        remoto = self.sync_remoto(cuenta)
-        escritas = 0
-        for rid, r in aqui.items():
-            x = {**(r.get("answers") or {}), fcu["sujeto_empresa_id"]: empresa_id, fcu["sujeto_empresa"]: empresa}
-            actual = (alla_filas.get(rid) or {}).get("answers") or {}
-            if rid not in alla_filas or any(actual.get(k) != v for k, v in x.items()):
-                remoto.upsert(otro.CUMPLIMIENTO_FORM, rid, x, "sync_cumplimiento")
-                escritas += 1
-        sobran = [i for i in alla_filas if i not in aqui]
-        if sobran:
-            otro.lkf_api.patch_record_list({"deleted_objects": [f"/api/infosync/form_answer/{i}/" for i in sobran]})
-
-        nuevos = {fc[k]: a.get(fc[k]) for k in self._SYNC_CAMPOS_CONTRATO}
-        if any(aa.get(k) != v for k, v in nuevos.items()):
-            otro._ctr_patch(otro.CONTRATOS_FORM, str(contrato_id), {**aa, **nuevos}, "sync_cumplimiento")
-        return {"cuenta": cuenta, "filas": len(aqui), "escritas": escritas, "borradas": len(sobran)}
+        filas = [{"id": str(r["_id"]), "answers": r.get("answers") or {}}
+                 for r in self._ctr_find(self.CUMPLIMIENTO_FORM, {f"answers.{fcu['contrato_id']}": str(contrato_id)})]
+        campos = {k: a.get(fc[k]) for k in self._SYNC_CAMPOS_CONTRATO}
+        return self.sync_llamar(con, "cumplimiento", {"contrato_id": str(contrato_id), "filas": filas,
+                                                      "campos": campos})
 
     def aceptar_contrato(self, contrato_id):
         """El contratista acepta un contrato Pendiente. El estatus nuevo lo decide
-        la cuenta del cliente, que es la que tiene los requerimientos (aquí no se
-        ven hasta el paso 3): Activo, o En documentación si falta un limitante."""
-        from .contratistas_contratos import ESTATUS_MANUAL_TODOS, label
+        la cuenta del cliente (tiene los requerimientos): primero allá; si falla,
+        aquí sigue Pendiente y se puede reintentar."""
+        from .contratistas_contratos import ESTATUS_MANUAL_TODOS
 
         rec = self._ctr_contrato_visible(contrato_id)
         f = self.ctr_f["contratos_de_servicio"]
@@ -430,26 +349,366 @@ class SyncContratosMixin:
             self._ctr_error("El contrato no está pendiente de aceptar.", 409)
         if self.ctr_empresa_activa_id() != str(a.get(f["contratista_id"]) or ""):
             self._ctr_error("Solo el contratista puede aceptar el contrato.", 403)
-        cuenta_cliente = self.sync_cuenta_de_empresa(a.get(f["cliente_id"]))
-        if not cuenta_cliente:
-            self._ctr_error("El cliente de este contrato no tiene cuenta de Clave10.", 409)
-        cliente = self.sync_servicio(cuenta_cliente)
-        del_cliente = cliente._ctr_get(cliente.CONTRATOS_FORM, contrato_id)
-        if not del_cliente:
-            self._ctr_error("El contrato ya no existe en la cuenta del cliente.", 409)
+        con = self.sync_conexion(a.get(f["relacion_id"]), "Contratista")
+        if not con:
+            self._ctr_error("Este contrato no tiene una conexión aceptada con la cuenta del cliente.", 409)
+        try:
+            del_cliente = self.sync_llamar(con, "aceptar_contrato", {"contrato_id": str(contrato_id)}) or {}
+        except SyncError as e:
+            self._ctr_error(f"No se pudo aceptar en la cuenta del cliente: {e}", 502)
 
         extra = [("Estatus", "Contrato aceptado por el contratista",
                   {"estatus_manual": "Pendiente"}, {"estatus_manual": None})]
-        # Primero el cliente: si falla, aquí sigue Pendiente y se puede reintentar.
-        # Ahí se recalcula el estatus, queda el evento en su historial y corre su
-        # motor de cumplimiento.
-        del_cliente_out = cliente._ctr_guardar_cambio(
-            del_cliente, {f["estatus_manual"]: None}, "aceptar_contrato", eventos_extra=extra)
         out = self._ctr_guardar_cambio(rec, {f["estatus_manual"]: None}, "aceptar_contrato", eventos_extra=extra)
-
-        estatus = del_cliente_out.get("estatus")
+        estatus = del_cliente.get("estatus")
         if estatus and out.get("estatus") != estatus:
             a = {**(self._ctr_get(self.CONTRATOS_FORM, contrato_id).get("answers") or {}), f["estatus"]: _opt(estatus)}
             self._ctr_patch(self.CONTRATOS_FORM, contrato_id, a, "aceptar_contrato")
             out = self.ctr_contrato_out(self._ctr_get(self.CONTRATOS_FORM, contrato_id))
         return out
+
+    # Documentos (solo de empresa: empleados y equipos son otros registros en
+    # cada cuenta). El dueño (contratista) manda el documento a cada cliente con
+    # quien lo comparte; el cliente regresa solo su decisión.
+
+    def _sync_conexiones_doc(self, a):
+        """[(conexión, cliente_id)] de los clientes a donde va un documento mío."""
+        f = self.ctr_f["documentos_de_cumplimiento"]
+        fr = self.ctr_f["relaciones_entre_empresas"]
+        if label(AMBITOS_DOC, a.get(f["dueno_tipo"])) not in (None, "Empresa"):
+            return []
+        duena = str(a.get(f["dueno_empresa_id"]) or "")
+        propia = self.ctr_empresa_propia()
+        if not propia or duena != str(propia["_id"]):
+            return []
+        out = []
+        for x in a.get(f["compartido_con"]) or []:
+            cliente_id = str(x.get(f["compartido_con_id"]) or "")
+            rel = self._ctr_find(self.RELACIONES_FORM, {f"answers.{fr['cliente_id']}": cliente_id,
+                                                        f"answers.{fr['contratista_id']}": duena}, one=True)
+            con = self.sync_conexion(str(rel["_id"]), "Contratista") if rel else None
+            if con:
+                out.append((con, cliente_id))
+        return out
+
+    def sync_documento(self, documento_id, borrado=None):
+        """Dueño: deja el documento igual en las cuentas de sus clientes (o lo
+        borra allá si `borrado` trae sus answers)."""
+        if borrado is not None:
+            a = borrado
+        else:
+            rec = self._ctr_get(self.DOCUMENTOS_FORM, documento_id)
+            if not rec:
+                return []
+            a = rec.get("answers") or {}
+        hechos = []
+        for con, cliente_id in self._sync_conexiones_doc(a):
+            payload = {"documento_id": str(documento_id), "answers": a, "borrar": borrado is not None}
+            hechos.append({"cliente": cliente_id, "res": self.sync_llamar(con, "documento", payload)})
+        return hechos
+
+    def sync_decision_documento(self, documento_id):
+        """Cliente: regresa su decisión sobre un documento del contratista."""
+        f = self.ctr_f["documentos_de_cumplimiento"]
+        fr = self.ctr_f["relaciones_entre_empresas"]
+        rec = self._ctr_get(self.DOCUMENTOS_FORM, documento_id)
+        if not rec:
+            return None
+        a = rec.get("answers") or {}
+        propia = self.ctr_empresa_propia()
+        if not propia:
+            return None
+        mia = str(propia["_id"])
+        rel = self._ctr_find(self.RELACIONES_FORM, {f"answers.{fr['cliente_id']}": mia,
+                                                    f"answers.{fr['contratista_id']}": str(a.get(f["dueno_empresa_id"]) or "")},
+                             one=True)
+        con = self.sync_conexion(str(rel["_id"]), "Cliente") if rel else None
+        if not con:
+            return None
+        aprobacion = next((x for x in a.get(f["aprobaciones"]) or []
+                           if str(x.get(f["aprobacion_cliente_id"]) or "") == mia), None)
+        if not aprobacion:
+            return None
+        return self.sync_llamar(con, "decision_documento", {
+            "documento_id": str(documento_id), "aprobacion": aprobacion,
+            "version": len(a.get(f["versiones"]) or [])})
+
+    def _sync_seguro(self, fn, *args, **kw):
+        try:
+            return fn(*args, **kw)
+        except Exception as e:  # noqa: BLE001
+            print(f"[sync] {fn.__name__}{args} no se pudo mandar: {e}")
+            return {"error": str(e)[:300]}
+
+    def upload_documento(self, documento):
+        out = super().upload_documento(documento)
+        self._sync_seguro(self.sync_documento, str(out.get("id")))
+        return out
+
+    def review_documento(self, documento_id, decision, motivo=""):
+        out = super().review_documento(documento_id, decision, motivo)
+        self._sync_seguro(self.sync_decision_documento, str(documento_id))
+        return out
+
+    def comment_documento(self, documento_id, texto):
+        out = super().comment_documento(documento_id, texto)
+        self._sync_seguro(self.sync_documento, str(documento_id))
+        return out
+
+    def update_compartido_documento(self, documento_id, compartido_con):
+        out = super().update_compartido_documento(documento_id, compartido_con)
+        self._sync_seguro(self.sync_documento, str(documento_id))
+        return out
+
+    def delete_documento(self, documento_id):
+        rec = self._ctr_get(self.DOCUMENTOS_FORM, documento_id) if self.DOCUMENTOS_FORM else None
+        out = super().delete_documento(documento_id)
+        if rec:
+            self._sync_seguro(self.sync_documento, str(documento_id), borrado=rec.get("answers") or {})
+        return out
+
+    # -------------------------------------------------- lado que recibe (entrada)
+
+    def sync_recibir(self, op, payload):
+        """Punto de entrada de /sync/<op>. Quien llama tiene que ser el usuario
+        entrante de una Conexión Aceptada de la relación que dice."""
+        fx = self.ctr_f["conexiones_entre_cuentas"]
+        payload = payload or {}
+        user_id = str((self.user or {}).get("user_id") or "")
+        relacion_id = str(payload.get("relacion_id") or "")
+        con = None
+        if user_id and relacion_id and getattr(self, "CONEXIONES_FORM", None):
+            con = self._ctr_find(self.CONEXIONES_FORM, {
+                f"answers.{fx['usuario_entrante_id']}": user_id,
+                f"answers.{fx['relacion_id']}": relacion_id,
+                f"answers.{fx['estado']}": _opt("Aceptada"),
+            }, one=True)
+        if not con:
+            self._ctr_error("Sin conexión aceptada para este usuario y relación.", 403)
+        rol = label(ROLES, (con.get("answers") or {}).get(fx["rol_local"]))
+        handlers = {
+            "ping": (None, self._sync_in_ping),
+            "contrato": ("Contratista", self._sync_in_contrato),
+            "cumplimiento": ("Contratista", self._sync_in_cumplimiento),
+            "decision_documento": ("Contratista", self._sync_in_decision_documento),
+            "aceptar_contrato": ("Cliente", self._sync_in_aceptar_contrato),
+            "documento": ("Cliente", self._sync_in_documento),
+        }
+        if op not in handlers:
+            self._ctr_error(f"Operación de sincronización desconocida: {op}", 404)
+        rol_requerido, fn = handlers[op]
+        if rol_requerido and rol != rol_requerido:
+            self._ctr_error(f"{op} solo se recibe en la cuenta del {rol_requerido.lower()}.", 403)
+        return fn(self.sync_yo(), relacion_id, payload)
+
+    def _sync_puede_escribir(self, yo, form_id, record_id):
+        """Un ObjectID que ya existe en otra forma no se pisa."""
+        try:
+            oid = ObjectId(str(record_id))
+        except Exception:  # noqa: BLE001
+            self._ctr_error(f"Id inválido: {record_id}", 400)
+        rec = yo.cr.find_one({"_id": oid}, {"form_id": 1, "deleted_at": 1})
+        if rec and rec.get("form_id") != form_id:
+            self._ctr_error(f"El registro {record_id} es de otra forma.", 403)
+        return rec
+
+    def _sync_in_ping(self, yo, relacion_id, p):
+        return {"cuenta": yo.sync_mi_cuenta(), "relacion_id": relacion_id}
+
+    def _sync_in_contrato(self, yo, relacion_id, p):
+        fc = self.ctr_f["contratos_de_servicio"]
+        fr = self.ctr_f["relaciones_entre_empresas"]
+        fe = self.ctr_f["empresas"]
+        c, r, e = (p.get(k) or {} for k in ("contrato", "relacion", "empresa_cliente"))
+        ca, ra, ea = (dict(x.get("answers") or {}) for x in (c, r, e))
+        if str(r.get("id")) != relacion_id or str(ca.get(fc["relacion_id"]) or "") != relacion_id:
+            self._ctr_error("El contrato no es de la relación de esta conexión.", 403)
+        if str(ra.get(fr["cliente_id"]) or "") != str(e.get("id")) or str(ca.get(fc["cliente_id"]) or "") != str(e.get("id")):
+            self._ctr_error("La empresa cliente no coincide con la relación.", 403)
+        propia = yo.ctr_empresa_propia()
+        if not propia:
+            self._ctr_error("Esta cuenta no tiene empresa propia registrada.", 409)
+        if str(e.get("id")) == str(propia["_id"]):
+            self._ctr_error("La empresa cliente no puede ser la empresa propia.", 403)
+        contratista_id = str(propia["_id"])
+        contratista = (propia.get("answers") or {}).get(fe["razon_social"]) or ca.get(fc["contratista"])
+        self._sync_puede_escribir(yo, yo.EMPRESAS_FORM, e["id"])
+        rel_previa = self._sync_puede_escribir(yo, yo.RELACIONES_FORM, relacion_id)
+        if rel_previa:
+            prev = (yo._ctr_get(yo.RELACIONES_FORM, relacion_id) or {}).get("answers") or {}
+            if prev and str(prev.get(fr["cliente_id"]) or "") != str(e.get("id")):
+                self._ctr_error("La relación ya existe con otro cliente.", 403)
+        previo = self._sync_puede_escribir(yo, yo.CONTRATOS_FORM, c.get("id"))
+        existente = yo._ctr_get(yo.CONTRATOS_FORM, c["id"]) if previo else None
+        if existente and str((existente.get("answers") or {}).get(fc["relacion_id"]) or "") != relacion_id:
+            self._ctr_error("El contrato ya existe en otra relación.", 403)
+
+        remoto = yo.sync_yo_remoto()
+        ea[fe["es_propia"]] = _opt("No")
+        remoto.upsert(yo.EMPRESAS_FORM, e["id"], ea, "sync_empresa_cliente")
+        ra[fr["contratista_id"]], ra[fr["contratista"]] = contratista_id, contratista
+        remoto.upsert(yo.RELACIONES_FORM, relacion_id, ra, "sync_relacion")
+        ca[fc["contratista_id"]], ca[fc["contratista"]] = contratista_id, contratista
+        ca[fc["relacion"]] = f"{ca.get(fc['cliente'])} → {contratista}"
+        if existente:
+            ea_prev = existente.get("answers") or {}
+            ca[fc["estatus_manual"]] = ea_prev.get(fc["estatus_manual"])
+            ca[fc["estatus"]] = ea_prev.get(fc["estatus"])
+        else:
+            ca[fc["estatus_manual"]] = _opt("Pendiente")
+            ca[fc["estatus"]] = _opt("Pendiente")
+        accion = remoto.upsert(yo.CONTRATOS_FORM, c["id"], ca, "sync_contrato")
+        return {"contrato": str(c["id"]), "accion": accion}
+
+    def _sync_in_cumplimiento(self, yo, relacion_id, p):
+        fc = self.ctr_f["contratos_de_servicio"]
+        fcu = self.ctr_f["cumplimiento_de_requerimientos"]
+        contrato_id = str(p.get("contrato_id") or "")
+        contrato = yo._ctr_get(yo.CONTRATOS_FORM, contrato_id)
+        if not contrato:
+            return {"contrato": contrato_id, "sin_contrato": True}
+        aa = contrato.get("answers") or {}
+        if str(aa.get(fc["relacion_id"]) or "") != relacion_id:
+            self._ctr_error("El contrato no es de la relación de esta conexión.", 403)
+        empresa_id, empresa = aa.get(fc["contratista_id"]), aa.get(fc["contratista"])
+        filtro = {f"answers.{fcu['contrato_id']}": contrato_id}
+        actuales = {str(r["_id"]): r for r in yo._ctr_find(yo.CUMPLIMIENTO_FORM, filtro)}
+        remoto = yo.sync_yo_remoto()
+        llegan, escritas = set(), 0
+        for fila in p.get("filas") or []:
+            rid, x = str(fila.get("id") or ""), dict(fila.get("answers") or {})
+            if str(x.get(fcu["contrato_id"]) or "") != contrato_id:
+                self._ctr_error(f"La fila {rid} no es de este contrato.", 403)
+            if rid not in actuales:
+                if self._sync_puede_escribir(yo, yo.CUMPLIMIENTO_FORM, rid):
+                    self._ctr_error(f"La fila {rid} ya existe en otro contrato.", 403)
+            x[fcu["sujeto_empresa_id"]], x[fcu["sujeto_empresa"]] = empresa_id, empresa
+            llegan.add(rid)
+            actual = (actuales.get(rid) or {}).get("answers") or {}
+            if rid not in actuales or any(actual.get(k) != v for k, v in x.items()):
+                remoto.upsert(yo.CUMPLIMIENTO_FORM, rid, x, "sync_cumplimiento")
+                escritas += 1
+        sobran = [i for i in actuales if i not in llegan]
+        remoto.borrar(sobran)
+        campos = p.get("campos") or {}
+        nuevos = {fc[k]: campos.get(k) for k in self._SYNC_CAMPOS_CONTRATO if k in campos}
+        if any(aa.get(k) != v for k, v in nuevos.items()):
+            yo._ctr_patch(yo.CONTRATOS_FORM, contrato_id, {**aa, **nuevos}, "sync_cumplimiento")
+        return {"contrato": contrato_id, "filas": len(llegan), "escritas": escritas, "borradas": len(sobran)}
+
+    def _sync_in_aceptar_contrato(self, yo, relacion_id, p):
+        from .contratistas_contratos import ESTATUS_MANUAL_TODOS
+
+        f = self.ctr_f["contratos_de_servicio"]
+        contrato_id = str(p.get("contrato_id") or "")
+        rec = yo._ctr_get(yo.CONTRATOS_FORM, contrato_id)
+        if not rec:
+            self._ctr_error("El contrato ya no existe en la cuenta del cliente.", 404)
+        a = rec.get("answers") or {}
+        if str(a.get(f["relacion_id"]) or "") != relacion_id:
+            self._ctr_error("El contrato no es de la relación de esta conexión.", 403)
+        if label(ESTATUS_MANUAL_TODOS, a.get(f["estatus_manual"])) != "Pendiente":
+            self._ctr_error("El contrato no está pendiente de aceptar.", 409)
+        extra = [("Estatus", "Contrato aceptado por el contratista",
+                  {"estatus_manual": "Pendiente"}, {"estatus_manual": None})]
+        out = yo._ctr_guardar_cambio(rec, {f["estatus_manual"]: None}, "aceptar_contrato", eventos_extra=extra)
+        return {"contrato": contrato_id, "estatus": out.get("estatus")}
+
+    def _sync_in_documento(self, yo, relacion_id, p):
+        from .contratistas_documentos import DECISIONES
+
+        f = self.ctr_f["documentos_de_cumplimiento"]
+        fr = self.ctr_f["relaciones_entre_empresas"]
+        documento_id = str(p.get("documento_id") or "")
+        rel = yo._ctr_get(yo.RELACIONES_FORM, relacion_id)
+        if not rel:
+            self._ctr_error("La relación de esta conexión no existe.", 409)
+        ra = rel.get("answers") or {}
+        dueno_id, dueno = str(ra.get(fr["contratista_id"]) or ""), ra.get(fr["contratista"]) or ""
+        cliente_id, cliente = str(ra.get(fr["cliente_id"]) or ""), ra.get(fr["cliente"]) or ""
+        previo = self._sync_puede_escribir(yo, yo.DOCUMENTOS_FORM, documento_id)
+        existente = yo._ctr_get(yo.DOCUMENTOS_FORM, documento_id) if previo else None
+        ea = (existente or {}).get("answers") or {}
+        if existente and str(ea.get(f["dueno_empresa_id"]) or "") != dueno_id:
+            self._ctr_error("El documento es de otra empresa.", 403)
+        if previo and not existente:
+            self._ctr_error("El documento ya fue borrado en esta cuenta.", 409)
+
+        if p.get("borrar"):
+            if not existente:
+                return {"documento": documento_id, "accion": "no_existia"}
+            decididas = [x for x in ea.get(f["aprobaciones"]) or []
+                         if label(DECISIONES, x.get(f["aprobacion_decision"])) in ("Aprobado", "Rechazado")]
+            if decididas:
+                self._ctr_error("El cliente ya revisó este documento: no se puede borrar.", 409)
+            yo.sync_yo_remoto().borrar([documento_id])
+            yo._doc_recalcular(dueno_id, {cliente_id})
+            return {"documento": documento_id, "accion": "borrado"}
+
+        x = dict(p.get("answers") or {})
+        compartido = {str(c.get(f["compartido_con_id"]) or "") for c in x.get(f["compartido_con"]) or []}
+        if cliente_id not in compartido:
+            self._ctr_error("El documento no está compartido con este cliente.", 403)
+        if label(AMBITOS_DOC, x.get(f["dueno_tipo"])) not in (None, "Empresa"):
+            self._ctr_error("Solo se sincronizan documentos de empresa.", 400)
+        x[f["dueno_empresa_id"]], x[f["dueno_empresa"]] = dueno_id, dueno
+        # Aquí no se ve con qué otros clientes lo compartió.
+        x[f["compartido_con"]] = [c for c in x.get(f["compartido_con"]) or []
+                                  if str(c.get(f["compartido_con_id"]) or "") == cliente_id]
+        # Las aprobaciones nunca vienen de fuera: aquí solo cuenta la de este
+        # cliente, y una versión nueva la regresa a Pendiente.
+        mia = next((a for a in ea.get(f["aprobaciones"]) or []
+                    if str(a.get(f["aprobacion_cliente_id"]) or "") == cliente_id), None)
+        version_nueva = len(x.get(f["versiones"]) or []) > len(ea.get(f["versiones"]) or [])
+        if not mia or version_nueva:
+            mia = {f["aprobacion_cliente_id"]: cliente_id, f["aprobacion_cliente"]: cliente,
+                   f["aprobacion_decision"]: _opt("Pendiente")}
+        x[f["aprobaciones"]] = [mia]
+        # Comentarios: se juntan los de las dos cuentas (sin repetir).
+        vistos, comentarios = set(), []
+        for c in list(ea.get(f["comentarios"]) or []) + list(x.get(f["comentarios"]) or []):
+            k = (c.get(f["comentario_autor"]), c.get(f["comentario_fecha"]), c.get(f["comentario_texto"]))
+            if k not in vistos:
+                vistos.add(k)
+                comentarios.append(c)
+        x[f["comentarios"]] = comentarios
+        x[f["estatus"]] = _opt(yo._doc_estatus(x))
+        accion = yo.sync_yo_remoto().upsert(yo.DOCUMENTOS_FORM, documento_id, x, "sync_documento")
+        yo._doc_recalcular(dueno_id, {cliente_id})
+        return {"documento": documento_id, "accion": accion}
+
+    def _sync_in_decision_documento(self, yo, relacion_id, p):
+        f = self.ctr_f["documentos_de_cumplimiento"]
+        fr = self.ctr_f["relaciones_entre_empresas"]
+        documento_id = str(p.get("documento_id") or "")
+        rec = yo._ctr_get(yo.DOCUMENTOS_FORM, documento_id)
+        if not rec:
+            self._ctr_error("El documento no existe en la cuenta del contratista.", 404)
+        a = dict(rec.get("answers") or {})
+        propia = yo.ctr_empresa_propia()
+        if not propia or str(a.get(f["dueno_empresa_id"]) or "") != str(propia["_id"]):
+            self._ctr_error("El documento no es de esta empresa.", 403)
+        rel = yo._ctr_get(yo.RELACIONES_FORM, relacion_id)
+        cliente_id = str(((rel or {}).get("answers") or {}).get(fr["cliente_id"]) or "")
+        compartido = {str(c.get(f["compartido_con_id"]) or ""): c.get(f["compartido_con_nombre"]) or ""
+                      for c in a.get(f["compartido_con"]) or []}
+        if not cliente_id or cliente_id not in compartido:
+            self._ctr_error("El documento no está compartido con este cliente.", 403)
+        versiones = list(a.get(f["versiones"]) or [])
+        if int(p.get("version") or 0) != len(versiones):
+            self._ctr_error("La decisión es de una versión anterior del documento.", 409)
+        llega = p.get("aprobacion") or {}
+        campos = ("aprobacion_decision", "aprobacion_revisor", "aprobacion_fecha", "aprobacion_motivo")
+        nueva = {f["aprobacion_cliente_id"]: cliente_id, f["aprobacion_cliente"]: compartido[cliente_id],
+                 **{f[k]: llega.get(f[k]) for k in campos if llega.get(f[k]) is not None}}
+        a[f["aprobaciones"]] = [x for x in a.get(f["aprobaciones"]) or []
+                                if str(x.get(f["aprobacion_cliente_id"]) or "") != cliente_id] + [nueva]
+        estatus = yo._doc_estatus(a)
+        a[f["estatus"]] = _opt(estatus)
+        if versiones:
+            ultima = dict(versiones[-1])
+            ultima[f["version_estatus"]] = _opt(estatus)
+            versiones[-1] = ultima
+            a[f["versiones"]] = versiones
+        yo._ctr_patch(yo.DOCUMENTOS_FORM, documento_id, a, "sync_decision_documento")
+        return {"documento": documento_id, "estatus": estatus}

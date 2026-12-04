@@ -409,6 +409,17 @@ CONTRATISTAS_FIELDS = {
         'comentario_evidencias': 'eed76873039ffdd218f88ddd',
         'estatus': 'e396947e04a2bf57dacde1e3',
     },
+    'conexiones_entre_cuentas': {
+        'relacion_id': 'b12a2c167a62ced566cbd2b8',
+        'relacion': '5ee328fd2c9ab95b6c8e2feb',
+        'cuenta_remota': '4a7e986e6c0a2e0a2384c5e9',
+        'rol_local': '6988aebe0022bcc59e371f7d',
+        'estado': '09d20cd700c0c11b0bcea7e5',
+        'usuario_entrante_id': '944988ae4b8d1206f1cbdd3c',
+        'usuario_entrante': '99e2f8529bf529f035fefd01',
+        'usuario_saliente': '70d9e5440a3a47bb10bb3759',
+        'api_key_saliente': '1b166d72e77fa8aeadcd850e',
+    },
     'empleados': {
         'empresa_id': '7fc28a60ba83bb4750c184ac',
         'empresa': '4bcb671c8a7a15a7b34d093f',

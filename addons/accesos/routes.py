@@ -2655,6 +2655,15 @@ async def post_aceptar_contrato(request: Request):
     return json({"data": response}, status=200)
 
 
+@accesos_bp.post("/sync/<op>")
+async def post_sync(request: Request, op: str):
+    """Llamadas de la cuenta del cliente o del contratista (script sync_sdk.py).
+    La guarda está en service.sync_recibir: solo el usuario entrante de una
+    Conexión Aceptada."""
+    response = await asyncio.to_thread(service.sync_recibir, op, _ocr_payload(request))
+    return json({"data": response}, status=200)
+
+
 @accesos_bp.post("/contratos/get_historial_contrato")
 async def post_get_historial_contrato(request: Request):
     response = service.get_historial_contrato(_ocr_payload(request).get("contrato_id"))

@@ -20,7 +20,6 @@ import pytz
 import simplejson
 from bson import ObjectId
 
-from .contratistas_sync import SyncError
 
 DIAS_POR_VENCER = 30
 
@@ -610,10 +609,12 @@ class ContratosMixin:
             f["cumplimiento_pct"]: 0, f["cumplimiento_contrato_pct"]: 0,
             f["cumplimiento_empleados_pct"]: 0, f["cumplimiento_periodicos_pct"]: 0,
         })
-        # Contratista con cuenta de Clave10: el contrato nace Pendiente y se copia
-        # a su cuenta (contratistas_sync.py).
-        cuenta_contratista = self.sync_cuenta_de_empresa(rel["contratista_id"])
-        if cuenta_contratista:
+        # Relación con conexión aceptada a la cuenta del contratista: el contrato
+        # nace Pendiente y se le manda (contratistas_sync.py).
+        conexion = self.sync_conexion(str(contrato.get("relacion")), "Cliente")
+        cuenta_contratista = (conexion or {}).get("answers", {}).get(
+            self.ctr_f["conexiones_entre_cuentas"]["cuenta_remota"]) if conexion else None
+        if conexion:
             a[f["estatus_manual"]] = opt("Pendiente")
             a[f["estatus"]] = opt("Pendiente")
         a = {k: v for k, v in a.items() if v is not None}
@@ -622,11 +623,11 @@ class ContratosMixin:
             self._ctr_error("LinkaForm no regresó el id del contrato creado.", 500)
         self._ctr_evento(contrato_id, folio, "Creación", f"Contrato {folio} creado: {a.get(f['objeto'])}")
         self.cum_despues_de_contrato(contrato_id)
-        if cuenta_contratista:
+        if conexion:
             try:
                 self.sync_contrato_a_contratista(contrato_id)
                 detalle = f"Enviado a la cuenta {cuenta_contratista} del contratista para que lo acepte"
-            except SyncError as e:
+            except Exception as e:  # noqa: BLE001 (SyncError o red: el contrato ya quedó aquí)
                 detalle = f"No se pudo enviar a la cuenta {cuenta_contratista}: {e}"[:500]
             self._ctr_evento(contrato_id, folio, "Estatus", detalle)
         return self.get_contrato(contrato_id)
