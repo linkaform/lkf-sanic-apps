@@ -14,8 +14,10 @@
    sus credenciales, cifradas. El contratista guarda su Conexión Aceptada y le
    pide los contratos que ya existían.
 
-Las API keys viajan solo entre servidores y cifradas con LKF_SYNC_KEY (la misma
-en todas las cuentas de un ambiente). Los usuarios de relación se crean al
+Las API keys viajan solo entre servidores, cifradas con una llave sacada del
+token de la invitación (lo conocen las dos cuentas y nadie más; así no quedan
+en claro en los logs del runner). Guardadas, cada cuenta las cifra con su
+propia APIKEY (`sync_guardar_api_key`): no hay llave compartida que configurar. Los usuarios de relación se crean al
 aceptar; si algo falla a medias se puede reintentar: el alta reusa el usuario
 por nombre (`sync-<cuenta remota>-<folio de la relación>`).
 """
@@ -218,7 +220,7 @@ class ConexionesMixin:
         fx, fr, fe = (self.ctr_f[k] for k in ("conexiones_entre_cuentas", "relaciones_entre_empresas", "empresas"))
         rec = self._cnx_invitacion(conexion_id, token)
         try:
-            cred = json.loads(sync_descifrar(credenciales))
+            cred = json.loads(sync_descifrar(credenciales, token, "canje"))
         except (SyncError, ValueError, TypeError):
             self._cnx_error("Las credenciales de la invitación no son válidas.", 400)
         r = requests.post(f"{self._cnx_api()}/user_admin/login/",
@@ -243,7 +245,7 @@ class ConexionesMixin:
         a.update({
             fx["cuenta_remota"]: cuenta, fx["estado"]: _opt("Aceptada"),
             fx["usuario_entrante_id"]: user_id, fx["usuario_entrante"]: username,
-            fx["usuario_saliente"]: cred["username"], fx["api_key_saliente"]: sync_cifrar(cred["api_key"]),
+            fx["usuario_saliente"]: cred["username"], fx["api_key_saliente"]: self.sync_guardar_api_key(cred["api_key"]),
             fx["token_hash"]: "", fx["token_vence"]: "",
         })
         yo = self.sync_yo_remoto()
@@ -251,7 +253,7 @@ class ConexionesMixin:
         if emp and not previa:
             yo.upsert(self.EMPRESAS_FORM, str(emp["_id"]), {**emp["answers"], fe["cuenta_id"]: cuenta}, "canjear_invitacion")
         return {"cuenta": self.sync_mi_cuenta(), "relacion_id": str(rel["_id"]), "relacion": a.get(fx["relacion"]),
-                "credenciales": sync_cifrar(json.dumps({"username": username, "api_key": api_key}))}
+                "credenciales": sync_cifrar(json.dumps({"username": username, "api_key": api_key}), token, "canje")}
 
     def _sync_in_pedir_contratos(self, yo, relacion_id, p):
         """El contratista recién conectado pide los contratos que ya existían."""
@@ -315,9 +317,9 @@ class ConexionesMixin:
         user_id, api_key = self.cnx_alta_usuario(username, f"Sync cuenta {cuenta} · {inv.get('cliente') or ''}")
         res = self._cnx_llamar_publico(cuenta, "canjear_invitacion", {
             "conexion_id": conexion_id, "token": token,
-            "credenciales": sync_cifrar(json.dumps({"username": username, "api_key": api_key}))}) or {}
+            "credenciales": sync_cifrar(json.dumps({"username": username, "api_key": api_key}), token, "canje")}) or {}
         try:
-            cred = json.loads(sync_descifrar(res.get("credenciales")))
+            cred = json.loads(sync_descifrar(res.get("credenciales"), token, "canje"))
         except (SyncError, ValueError, TypeError):
             self._cnx_error("La cuenta del cliente respondió sin credenciales válidas.", 502)
 
@@ -326,7 +328,7 @@ class ConexionesMixin:
             fx["relacion_id"]: relacion_id, fx["relacion"]: res.get("relacion") or "",
             fx["cuenta_remota"]: cuenta, fx["rol_local"]: _opt("Contratista"), fx["estado"]: _opt("Aceptada"),
             fx["usuario_entrante_id"]: user_id, fx["usuario_entrante"]: username,
-            fx["usuario_saliente"]: cred["username"], fx["api_key_saliente"]: sync_cifrar(cred["api_key"]),
+            fx["usuario_saliente"]: cred["username"], fx["api_key_saliente"]: self.sync_guardar_api_key(cred["api_key"]),
         })
         mio_id = str(previa["_id"]) if previa else str(ObjectId())
         self.sync_yo_remoto().upsert(self.CONEXIONES_FORM, mio_id, a, "aceptar_conexion")

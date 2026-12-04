@@ -20,8 +20,10 @@ Probado contra la API (pruebas del paso 0 y del 12-04):
 
 Conexión por relación, en cada cuenta: rol_local (Cliente / Contratista),
 cuenta_remota, usuario_entrante_id (quien nos llama), usuario_saliente +
-api_key_saliente cifrada (con quien llamamos). Cifrado: Fernet con la llave
-de la variable de entorno LKF_SYNC_KEY.
+api_key_saliente cifrada (con quien llamamos). Cifrado: Fernet con una llave
+sacada de la APIKEY de esta cuenta (cada cuenta cifra lo suyo; no hay llave
+compartida que configurar). Si la APIKEY de la cuenta cambia, sus conexiones
+se tienen que volver a conectar.
 
 Pruebas locales: LKF_SYNC_RUN_URLS = {"<cuenta>": "<url scripts/run del
 miniback de esa cuenta>"} manda la llamada por nombre de script en vez de
@@ -79,26 +81,26 @@ class SyncError(Exception):
 
 # ------------------------------------------------------------------ cifrado
 
-def _fernet():
+def _fernet(secreto, uso):
     from cryptography.fernet import Fernet
 
-    clave = os.environ.get("LKF_SYNC_KEY")
-    if not clave:
-        raise SyncError("Falta LKF_SYNC_KEY para cifrar las credenciales de las conexiones.")
-    return Fernet(base64.urlsafe_b64encode(hashlib.sha256(clave.encode()).digest()))
+    if not secreto:
+        raise SyncError("Falta el secreto para cifrar las credenciales de la conexión.")
+    llave = hashlib.sha256(f"clave10-sync:{uso}:{secreto}".encode()).digest()
+    return Fernet(base64.urlsafe_b64encode(llave))
 
 
-def sync_cifrar(texto):
-    return _fernet().encrypt(str(texto).encode()).decode()
+def sync_cifrar(texto, secreto, uso):
+    return _fernet(secreto, uso).encrypt(str(texto).encode()).decode()
 
 
-def sync_descifrar(texto):
+def sync_descifrar(texto, secreto, uso, error="Las credenciales de la conexión no se pudieron descifrar."):
     from cryptography.fernet import InvalidToken
 
     try:
-        return _fernet().decrypt(str(texto).encode()).decode()
-    except InvalidToken:
-        raise SyncError("La API key de la conexión no se pudo descifrar (¿cambió LKF_SYNC_KEY?).")
+        return _fernet(secreto, uso).decrypt(str(texto).encode()).decode()
+    except (InvalidToken, ValueError, TypeError):
+        raise SyncError(error)
 
 
 # ---------------------------------------------------------- escribir en mi BD
@@ -274,8 +276,17 @@ class SyncContratosMixin:
         key = str(conexion["_id"])
         if key not in cache:
             cache[key] = LlamadaRemota(self.settings, a.get(fx["cuenta_remota"]), a.get(fx["usuario_saliente"]),
-                                       sync_descifrar(a.get(fx["api_key_saliente"])))
+                                       self.sync_leer_api_key(a.get(fx["api_key_saliente"])))
         return cache[key].llamar(op, {"relacion_id": a.get(fx["relacion_id"]), **payload})
+
+    def sync_guardar_api_key(self, api_key):
+        """Cifra con la APIKEY de esta cuenta lo que se guarda en la Conexión."""
+        return sync_cifrar(api_key, self.settings.config.get("APIKEY"), "guardado")
+
+    def sync_leer_api_key(self, cifrada):
+        return sync_descifrar(cifrada, self.settings.config.get("APIKEY"), "guardado",
+                              "La API key de la conexión no se pudo descifrar (¿cambió la APIKEY de la cuenta?). "
+                              "Hay que volver a conectar.")
 
     def sync_yo_remoto(self):
         """SDK de ESTA cuenta con su API key (no con el JWT de quien llamó)."""
