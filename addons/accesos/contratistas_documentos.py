@@ -159,6 +159,22 @@ class DocumentosMixin:
             self._doc_error("No tienes acceso a este documento.", 403)
         return rec
 
+    def _doc_nombre_requerimiento(self, req_id, mi_empresa):
+        """Nombre del requerimiento, o None si no existe. Primero el catálogo de la
+        cuenta; si no, el de una fila de cumplimiento de mi empresa: en un contrato
+        que llegó de la cuenta del cliente, el requerimiento es del catálogo del
+        cliente y solo viaja en sus filas (sincronización entre cuentas)."""
+        fq = self.ctr_f["requerimientos_de_cumplimiento"]
+        q = self._ctr_get(self.REQUERIMIENTOS_FORM, req_id) if self.REQUERIMIENTOS_FORM else None
+        if q:
+            return (q.get("answers") or {}).get(fq["nombre"]) or ""
+        if not self.CUMPLIMIENTO_FORM:
+            return None
+        fcu = self.ctr_f["cumplimiento_de_requerimientos"]
+        fila = self._ctr_find(self.CUMPLIMIENTO_FORM, {f"answers.{fcu['requerimiento_id']}": req_id,
+                                                       f"answers.{fcu['sujeto_empresa_id']}": mi_empresa}, one=True)
+        return ((fila or {}).get("answers") or {}).get(fcu["requerimiento"]) if fila else None
+
     def _doc_clientes(self, mi_empresa):
         """{empresa_id: razón social} de los clientes activos de mi empresa."""
         fr = self.ctr_f["relaciones_entre_empresas"]
@@ -281,6 +297,10 @@ class DocumentosMixin:
                                      f["aprobacion_cliente"]: x.get(f["aprobacion_cliente"]),
                                      f["aprobacion_decision"]: opt("Pendiente")}
                                     for x in a.get(f["aprobaciones"]) or []]
+            # La vigencia es de la versión: no heredar la anterior (si no, un
+            # documento nuevo aprobado sale Vencido con la fecha de la v1).
+            for k in ("vigencia_inicio", "vigencia_fin"):
+                a.pop(f[k], None)
             a.update(self._doc_datos_in(d))
             if d.get("nombre"):
                 a[f["nombre"]] = str(d["nombre"]).strip()
@@ -327,11 +347,11 @@ class DocumentosMixin:
                 self._doc_error("Falta el equipo dueño del documento.")
             a.update({f["dueno_equipo_id"]: str(dueno["equipo_id"]), f["dueno_equipo"]: str(dueno.get("equipo_nombre") or "")})
         if d.get("requerimiento_id"):
-            fq = self.ctr_f["requerimientos_de_cumplimiento"]
-            q = self._ctr_get(self.REQUERIMIENTOS_FORM, str(d["requerimiento_id"])) if self.REQUERIMIENTOS_FORM else None
-            if not q:
+            req_id = str(d["requerimiento_id"])
+            nombre_req = self._doc_nombre_requerimiento(req_id, mi_empresa)
+            if nombre_req is None:
                 self._doc_error("El requerimiento no existe.", 404)
-            a.update({f["requerimiento_id"]: str(q["_id"]), f["requerimiento"]: (q.get("answers") or {}).get(fq["nombre"]) or ""})
+            a.update({f["requerimiento_id"]: req_id, f["requerimiento"]: nombre_req})
         clientes = self._doc_clientes(mi_empresa)
         if d.get("compartido_con") is not None:
             pedidos = [str(i) for i in d["compartido_con"]]

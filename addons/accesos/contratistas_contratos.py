@@ -20,6 +20,8 @@ import pytz
 import simplejson
 from bson import ObjectId
 
+from .contratistas_sync import SyncError
+
 DIAS_POR_VENCER = 30
 
 PROPS = {
@@ -34,8 +36,10 @@ PROPS = {
 DIAS = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
 MESES = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto",
          "Septiembre", "Octubre", "Noviembre", "Diciembre"]
-ESTATUS = ["Activo", "Por vencer", "En documentación", "Vencido", "Pausado", "Cancelado"]
+ESTATUS = ["Activo", "Por vencer", "En documentación", "Vencido", "Pausado", "Cancelado", "Pendiente"]
 ESTATUS_MANUAL = ["Pausado", "Cancelado"]
+# Pendiente lo pone la sincronización entre cuentas y solo lo quita aceptar_contrato.
+ESTATUS_MANUAL_TODOS = ESTATUS_MANUAL + ["Pendiente"]
 ESTATUS_UBICACION = ["Activa", "En apertura", "Inactiva"]
 CLASES_EQUIPO = ["Equipo", "Vehículo", "Herramienta"]
 RECURRENCIA_TIPOS = ["Por día", "Semanal", "Mensual", "Configurable"]
@@ -442,9 +446,12 @@ class ContratosMixin:
     def ctr_calcular_estatus(self, a, contrato_id=None):
         """Orden de la spec: manual > Vencido > En documentación > Por vencer > Activo."""
         f = self.ctr_f["contratos_de_servicio"]
-        manual = label(ESTATUS_MANUAL, a.get(f["estatus_manual"]))
+        manual = label(ESTATUS_MANUAL_TODOS, a.get(f["estatus_manual"]))
         if manual:
             return manual
+        if self.sync_es_espejo(a):
+            # Lo decide la cuenta del cliente; aquí se conserva el último que mandó.
+            return label(ESTATUS, a.get(f["estatus"])) or "En documentación"
         hoy = self._ctr_hoy()
         fin = _fecha(a.get(f["fin"]))
         if fin and fin < hoy:
@@ -603,12 +610,25 @@ class ContratosMixin:
             f["cumplimiento_pct"]: 0, f["cumplimiento_contrato_pct"]: 0,
             f["cumplimiento_empleados_pct"]: 0, f["cumplimiento_periodicos_pct"]: 0,
         })
+        # Contratista con cuenta de Clave10: el contrato nace Pendiente y se copia
+        # a su cuenta (contratistas_sync.py).
+        cuenta_contratista = self.sync_cuenta_de_empresa(rel["contratista_id"])
+        if cuenta_contratista:
+            a[f["estatus_manual"]] = opt("Pendiente")
+            a[f["estatus"]] = opt("Pendiente")
         a = {k: v for k, v in a.items() if v is not None}
         contrato_id = self._ctr_post(self.CONTRATOS_FORM, a, "create_contrato")
         if not contrato_id:
             self._ctr_error("LinkaForm no regresó el id del contrato creado.", 500)
         self._ctr_evento(contrato_id, folio, "Creación", f"Contrato {folio} creado: {a.get(f['objeto'])}")
         self.cum_despues_de_contrato(contrato_id)
+        if cuenta_contratista:
+            try:
+                self.sync_contrato_a_contratista(contrato_id)
+                detalle = f"Enviado a la cuenta {cuenta_contratista} del contratista para que lo acepte"
+            except SyncError as e:
+                detalle = f"No se pudo enviar a la cuenta {cuenta_contratista}: {e}"[:500]
+            self._ctr_evento(contrato_id, folio, "Estatus", detalle)
         return self.get_contrato(contrato_id)
 
     def _ctr_guardar_cambio(self, rec, nuevos, accion, eventos_extra=None):
@@ -646,7 +666,9 @@ class ContratosMixin:
             self._ctr_error(f"Estatus manual inválido: {estatus_manual}")
         if not motivo:
             self._ctr_error("El motivo es requerido.")
-        actual = label(ESTATUS_MANUAL, (rec.get("answers") or {}).get(f["estatus_manual"]))
+        actual = label(ESTATUS_MANUAL_TODOS, (rec.get("answers") or {}).get(f["estatus_manual"]))
+        if actual == "Pendiente":
+            self._ctr_error("El contrato está pendiente de que el contratista lo acepte.", 409)
         if actual == "Cancelado":
             self._ctr_error("Un contrato cancelado no se puede reanudar ni pausar.", 409)
         nuevo = estatus_manual or None
