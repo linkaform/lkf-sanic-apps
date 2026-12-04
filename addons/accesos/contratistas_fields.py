@@ -59,6 +59,7 @@ CONTRATISTAS_FIELDS = {
         'dominio': 'f9fd9168da076dc447360b04',
         'terminos_aceptados_fecha': 'fb81008a9efe77851fcf90d8',
         'terminos_version': '72e63d3a84d3b3b676ee3219',
+        'cuenta_id': '2a1aa134af3e917fc932234c',
     },
     'relaciones_entre_empresas': {
         'folio': '8a8c1c5e87def69561bb8b06',

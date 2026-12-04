@@ -374,6 +374,11 @@ class CumplimientoMixin:
         if not rec:
             return None
         a = rec.get("answers") or {}
+        # Contrato que llegó de la cuenta del cliente: sus filas, % y estatus los
+        # manda el cliente (sync_cumplimiento_a_contratista). Aquí no se calculan:
+        # los requerimientos no existen en esta cuenta y se borrarían las filas.
+        if self.sync_es_espejo(a):
+            return {"contrato": str(contrato_id), "espejo": True}
         filas = self._cum_filas_contrato(rec, cache)
         existentes = self._ctr_find(self.CUMPLIMIENTO_FORM, {f"answers.{fcu['contrato_id']}": str(contrato_id)})
         res = self._cum_sincronizar(filas, existentes, str(a.get(fc["cliente_id"]) or ""), cache)
@@ -405,6 +410,7 @@ class CumplimientoMixin:
                                  {"estatus": antes}, {"estatus": despues})
         res.pop("estados", None)
         res.update({"contrato": str(contrato_id), "estatus": despues, "cumplimiento_pct": nuevos[fc["cumplimiento_pct"]]})
+        res["sync"] = self.sync_cumplimiento_seguro(str(contrato_id))
         return res
 
     def recalcular_relacion(self, relacion_id, cache=None):

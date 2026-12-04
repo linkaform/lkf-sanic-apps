@@ -2649,6 +2649,12 @@ async def post_change_status_contrato(request: Request):
     return json({"data": response}, status=200)
 
 
+@accesos_bp.post("/contratos/aceptar_contrato")
+async def post_aceptar_contrato(request: Request):
+    response = await asyncio.to_thread(service.aceptar_contrato, _ocr_payload(request).get("contrato_id"))
+    return json({"data": response}, status=200)
+
+
 @accesos_bp.post("/contratos/get_historial_contrato")
 async def post_get_historial_contrato(request: Request):
     response = service.get_historial_contrato(_ocr_payload(request).get("contrato_id"))
