@@ -480,8 +480,7 @@ class SyncContratosMixin:
         user_id = str((self.user or {}).get("user_id") or "")
         relacion_id = str(payload.get("relacion_id") or "")
         con = None
-        # Una conexión suspendida solo recibe el aviso para reanudarla.
-        estados = ["Aceptada", "Suspendida"] if op == "conexion_estado" else ["Aceptada"]
+        estados = ["Aceptada"]
         if user_id and relacion_id and getattr(self, "CONEXIONES_FORM", None):
             con = self._ctr_find(self.CONEXIONES_FORM, {
                 f"answers.{fx['usuario_entrante_id']}": user_id,

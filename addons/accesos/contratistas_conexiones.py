@@ -233,6 +233,11 @@ class ConexionesMixin:
         a = dict(rec.get("answers") or {})
         rel = self._ctr_get(self.RELACIONES_FORM, a.get(fx["relacion_id"]))
         ra = (rel or {}).get("answers") or {}
+        emp = self._ctr_get(self.EMPRESAS_FORM, ra.get(fr["contratista_id"]))
+        previa = str(((emp or {}).get("answers") or {}).get(fe["cuenta_id"]) or "")
+        if previa and previa != cuenta:
+            self._cnx_error(f"Este contratista ya está registrado con la cuenta {previa}; "
+                            f"la invitación no se puede aceptar desde la cuenta {cuenta}.", 409)
         username = _usuario(cuenta, ra.get(fr['folio']) or str(rel['_id'])[-6:])
         user_id, api_key = self.cnx_alta_usuario(username, f"Sync cuenta {cuenta} · {ra.get(fr['contratista']) or ''}")
         a.update({
@@ -243,8 +248,7 @@ class ConexionesMixin:
         })
         yo = self.sync_yo_remoto()
         yo.upsert(self.CONEXIONES_FORM, str(rec["_id"]), a, "canjear_invitacion")
-        emp = self._ctr_get(self.EMPRESAS_FORM, ra.get(fr["contratista_id"]))
-        if emp and str((emp.get("answers") or {}).get(fe["cuenta_id"]) or "") != cuenta:
+        if emp and not previa:
             yo.upsert(self.EMPRESAS_FORM, str(emp["_id"]), {**emp["answers"], fe["cuenta_id"]: cuenta}, "canjear_invitacion")
         return {"cuenta": self.sync_mi_cuenta(), "relacion_id": str(rel["_id"]), "relacion": a.get(fx["relacion"]),
                 "credenciales": sync_cifrar(json.dumps({"username": username, "api_key": api_key}))}
@@ -296,6 +300,9 @@ class ConexionesMixin:
         cuenta = str(cuenta or "").strip()
         if not cuenta.isdigit() or cuenta == self.sync_mi_cuenta():
             self._cnx_error("La cuenta del cliente no es válida.", 400)
+        propia = self.ctr_empresa_propia()
+        if not propia or self.ctr_empresa_activa_id() != str(propia["_id"]):
+            self._cnx_error("Solo un usuario de la empresa de esta cuenta puede aceptar la conexión.", 403)
         inv = self._cnx_llamar_publico(cuenta, "ver_invitacion", {"conexion_id": conexion_id, "token": token}) or {}
         relacion_id = str(inv.get("relacion_id") or "")
         if not relacion_id:
@@ -347,9 +354,8 @@ class ConexionesMixin:
             rid = (rec.get("answers") or {}).get(fx["relacion_id"])
             try:
                 self._rel_visible(rid, mi_empresa)
-            except Exception:  # noqa: BLE001 — relación ajena o todavía no llegó
-                if label(ROLES, (rec.get("answers") or {}).get(fx["rol_local"])) != "Contratista":
-                    continue
+            except Exception:  # noqa: BLE001 — relación ajena o que todavía no llega
+                continue
             out.append(self.cnx_out(rec))
         return out
 
@@ -368,18 +374,23 @@ class ConexionesMixin:
         self._rel_visible(a.get(fx["relacion_id"]))
         a[fx["estado"]] = _opt(estado)
         self.sync_yo_remoto().upsert(self.CONEXIONES_FORM, str(rec["_id"]), a, "estado_conexion")
+        # La otra cuenta solo se entera de una suspensión: reanudar lo decide cada
+        # cuenta por su lado (si no, quien fue suspendido podría reanudarse solo).
         aviso = None
-        try:
-            self.sync_llamar(rec, "conexion_estado", {"estado": estado})
-        except Exception as e:  # noqa: BLE001
-            aviso = f"La otra cuenta no se enteró: {str(e)[:200]}"
+        if estado == "Suspendida":
+            try:
+                self.sync_llamar(rec, "conexion_estado", {"estado": estado})
+            except Exception as e:  # noqa: BLE001
+                aviso = f"La otra cuenta no se enteró: {str(e)[:200]}"
+        else:
+            aviso = "Se reanudó de este lado; la otra cuenta también tiene que reanudarla."
         return {"conexion": self.cnx_out(self._ctr_get(self.CONEXIONES_FORM, str(rec["_id"]))), "aviso": aviso}
 
     def _sync_in_conexion_estado(self, yo, relacion_id, p, con):
         fx = self.ctr_f["conexiones_entre_cuentas"]
         estado = p.get("estado")
-        if estado not in ("Aceptada", "Suspendida"):
-            self._cnx_error("Estado no válido.")
+        if estado != "Suspendida":
+            self._cnx_error("La otra cuenta solo puede suspender la conexión.", 403)
         a = {**(con.get("answers") or {}), fx["estado"]: _opt(estado)}
         yo.sync_yo_remoto().upsert(yo.CONEXIONES_FORM, str(con["_id"]), a, "conexion_estado")
         return {"estado": estado}
