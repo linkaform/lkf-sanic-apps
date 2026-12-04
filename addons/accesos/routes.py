@@ -2663,7 +2663,7 @@ async def post_conexiones(request: Request, op: str):
     ops = {
         "invitar_conexion": lambda: service.invitar_conexion(p.get("relacion_id"), p.get("email")),
         "ver_invitacion": lambda: service.ver_invitacion(p.get("conexion_id"), p.get("token")),
-        "canjear_invitacion": lambda: service.canjear_invitacion(p.get("conexion_id"), p.get("token"), p.get("credenciales")),
+        "canjear_invitacion": lambda: service.canjear_invitacion(p.get("conexion_id"), p.get("token"), p.get("credenciales"), p.get("llave")),
         "revisar_invitacion": lambda: service.revisar_invitacion(p.get("cuenta"), p.get("conexion_id"), p.get("token")),
         "aceptar_conexion": lambda: service.aceptar_conexion(p.get("cuenta"), p.get("conexion_id"), p.get("token")),
         "list_conexiones": lambda: service.list_conexiones(p.get("relacion_id")),
