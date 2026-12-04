@@ -10367,7 +10367,11 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
                 ics_invitation = True
                 access_pass['fecha_desde_hasta'] = now_datetime_out
 
-        if not access_pass.get('config_limitar_acceso'):
+        # accesos_ilimitados: el pase se guarda con limite 0 (sin limite de entradas).
+        # Sin la bandera, un 0 o vacio sigue siendo 1 acceso como antes.
+        if access_pass.pop('accesos_ilimitados', False):
+            access_pass['config_limitar_acceso'] = 0
+        elif not access_pass.get('config_limitar_acceso'):
             access_pass['config_limitar_acceso'] = 1
 
         answers[self.pase_entrada_fields['acompanantes']]= access_pass.get('acompanantes', 0)
@@ -16476,6 +16480,8 @@ class Accesos(MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, Cum
         format_visita_a = self.format_ubicaciones_to_google_pass(visita_a_list)
         empresa = data.get('empresa', 'Sin especificar')
         num_accesos = data.get('num_accesos', 1)
+        if str(num_accesos) in ('0', '0.0'):
+            num_accesos = 'Ilimitados'
         fecha_desde = data.get('fecha_desde', '')
         fecha_hasta = data.get('fecha_hasta', '')
         geolocations = data.get('geolocations', [])
