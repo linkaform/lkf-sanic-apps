@@ -532,13 +532,18 @@ class SyncContratosMixin:
             self._ctr_error("La empresa cliente no puede ser la empresa propia.", 403)
         contratista_id = str(propia["_id"])
         contratista = (propia.get("answers") or {}).get(fe["razon_social"]) or ca.get(fc["contratista"])
-        self._sync_puede_escribir(yo, yo.EMPRESAS_FORM, e["id"])
+        emp_previa = self._sync_puede_escribir(yo, yo.EMPRESAS_FORM, e["id"])
         rel_previa = self._sync_puede_escribir(yo, yo.RELACIONES_FORM, relacion_id)
-        if rel_previa:
-            prev = (yo._ctr_get(yo.RELACIONES_FORM, relacion_id) or {}).get("answers") or {}
-            if prev and str(prev.get(fr["cliente_id"]) or "") != str(e.get("id")):
-                self._ctr_error("La relación ya existe con otro cliente.", 403)
         previo = self._sync_puede_escribir(yo, yo.CONTRATOS_FORM, c.get("id"))
+        if any(x and x.get("deleted_at") for x in (emp_previa, rel_previa, previo)):
+            self._ctr_error("La empresa, la relación o el contrato ya fue borrado en esta cuenta.", 409)
+        prev = ((yo._ctr_get(yo.RELACIONES_FORM, relacion_id) or {}).get("answers") or {}) if rel_previa else {}
+        if prev and str(prev.get(fr["cliente_id"]) or "") != str(e.get("id")):
+            self._ctr_error("La relación ya existe con otro cliente.", 403)
+        # Una empresa que ya existe aquí solo se actualiza si es el cliente de
+        # esta misma relación: si no, la otra cuenta podría pisar cualquiera.
+        if emp_previa and not prev:
+            self._ctr_error("La empresa cliente ya existe en esta cuenta fuera de esta relación.", 403)
         existente = yo._ctr_get(yo.CONTRATOS_FORM, c["id"]) if previo else None
         if existente and str((existente.get("answers") or {}).get(fc["relacion_id"]) or "") != relacion_id:
             self._ctr_error("El contrato ya existe en otra relación.", 403)
