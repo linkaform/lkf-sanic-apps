@@ -43,6 +43,7 @@ from wallet.models import Pass, Generic, Barcode, Field
 #! propio contexto, asi que no se cruza con otras peticiones.
 KIOSKO_PROP = 'kiosko_facial'
 KIOSKO_MARCA = contextvars.ContextVar('kiosko_facial_marca', default=None)
+_KIOSK_USERS_CACHE = {}  # account_id -> (user_ids, expira)
 
 
 class MyPass(Pass):
@@ -822,22 +823,63 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
             properties[KIOSKO_PROP] = dict(marca)
         return properties
 
+    def kiosk_user_ids(self):
+        """
+        Usuarios kiosko de la cuenta: los que tienen la key de menu `kiosko_facial` en su
+        ultimo registro de Configuracion de Menus. Solo sus registros pueden traer una marca
+        de kiosko valida; cualquier cliente puede escribir `properties` al crear un registro.
+        Cache de 60 s por cuenta.
+        """
+        now = time_module.time()
+        hit = _KIOSK_USERS_CACHE.get(self.account_id)
+        if hit and hit[1] > now:
+            return hit[0]
+        mf = self.menu_form_fields
+        rows = self.cr.aggregate([
+            {"$match": {"form_id": self.MENUS_FORM, "deleted_at": {"$exists": False}}},
+            {"$sort": {"_id": -1}},
+            {"$group": {
+                "_id": f"$answers.{self.USUARIOS_OBJ_ID}.{mf['usuario_id']}",
+                "keys": {"$first": f"$answers.{mf['elementos']}.{self.MENUS_CATALOG_OBJ_ID}.{mf['key']}"},
+            }},
+        ])
+        ids = []
+        for row in rows:
+            keys = [self.unlist(k) for k in (row.get('keys') or [])]
+            uid = self.same_user_id(row.get('_id'))
+            if uid and KIOSKO_PROP in keys:
+                ids.append(uid)
+        _KIOSK_USERS_CACHE[self.account_id] = (ids, now + 60)
+        return ids
+
     def owner_match(self, user_id):
         """
-        Filtro de Mongo para "registro de este usuario": lo creo el, o lo creo un kiosko
-        facial a su nombre (properties.kiosko_facial.user_id). Acepta un id o una lista.
-        Los registros sin marca se filtran igual que antes (por created_by_id).
+        Filtro de Mongo para "registro de este usuario": lo creo el, o lo creo un usuario
+        kiosko a su nombre (properties.kiosko_facial.user_id). Acepta un id o una lista.
+        La marca solo cuenta si quien creo el registro es usuario kiosko; los registros que
+        un kiosko hizo a nombre de otro ya no cuentan como del kiosko.
         """
         value = {'$in': list(user_id)} if isinstance(user_id, (list, tuple, set)) else user_id
-        return {'$or': [{'created_by_id': value}, {f'properties.{KIOSKO_PROP}.user_id': value}]}
+        kiosks = self.kiosk_user_ids()
+        return {'$or': [
+            {'created_by_id': value, '$or': [
+                {f'properties.{KIOSKO_PROP}.user_id': {'$exists': False}},
+                {'created_by_id': {'$nin': kiosks}},
+            ]},
+            {f'properties.{KIOSKO_PROP}.user_id': value, 'created_by_id': {'$in': kiosks}},
+        ]}
 
     def owner_fields(self):
-        """Proyeccion del dueno real: el empleado de la marca del kiosko o, si no hay marca, quien lo creo."""
+        """Proyeccion del dueno real: el empleado de la marca si la puso un usuario kiosko; si no, quien lo creo."""
         marca = f'$properties.{KIOSKO_PROP}'
+        valida = {'$and': [
+            {'$ne': [{'$ifNull': [f'{marca}.user_id', None]}, None]},
+            {'$in': ['$created_by_id', self.kiosk_user_ids()]},
+        ]}
         return {
-            'created_by_id': {'$ifNull': [f'{marca}.user_id', '$created_by_id']},
-            'created_by_name': {'$ifNull': [f'{marca}.name', '$created_by_name']},
-            'created_by_email': {'$ifNull': [f'{marca}.email', '$created_by_email']},
+            'created_by_id': {'$cond': [valida, f'{marca}.user_id', '$created_by_id']},
+            'created_by_name': {'$cond': [valida, f'{marca}.name', '$created_by_name']},
+            'created_by_email': {'$cond': [valida, f'{marca}.email', '$created_by_email']},
         }
 
     def roles_to_grupo_roles(self, roles):
