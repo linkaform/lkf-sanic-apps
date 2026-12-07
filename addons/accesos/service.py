@@ -13153,6 +13153,7 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
             'folio': {'label': 'Folio', 'paths': ['folio']},
             'tipo_incidencia': {'label': 'Incidente', 'paths': [
                 f"answers.{f['incidencia_catalog']}.{f['incidencia']}", f"answers.{f['incidencia']}"]},
+            'categoria': {'label': 'Categoría', 'paths': [f"answers.{f['incidencia_catalog']}.{f['categoria']}"]},
             'estatus_incidencia': {
                 'label': 'Estatus',
                 'paths': [estatus],
