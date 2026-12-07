@@ -81,6 +81,13 @@ def _unlist(v):
     return v
 
 
+def _texto(value, msg):
+    """Parámetro que va a un filtro de Mongo: solo texto (un dict como {"$ne": null} cambiaría el filtro)."""
+    if not isinstance(value, str) or not value:
+        raise FaceError(msg)
+    return value
+
+
 def _session_user(service):
     user_id = service.user.get('user_id')
     if not user_id:
@@ -182,8 +189,7 @@ def employees(service):
 
 def enroll(service, image_b64, employee_id, reset=False, consent=False):
     """Agrega una captura al empleado. reset=True empieza el registro desde cero."""
-    if not employee_id:
-        raise FaceError('Elige a quién vas a registrar')
+    employee_id = _texto(employee_id, 'Elige a quién vas a registrar')
     if reset and not consent:
         raise FaceError('Falta confirmar el consentimiento del empleado')
     found = _employees(service, employee_id)
@@ -217,8 +223,7 @@ def enroll(service, image_b64, employee_id, reset=False, consent=False):
 
 
 def forget(service, employee_id):
-    if not employee_id:
-        raise FaceError('Falta el empleado')
+    employee_id = _texto(employee_id, 'Falta el empleado')
     return {'deleted': _coll(service).delete_many({'employee_id': employee_id}).deleted_count}
 
 
@@ -388,6 +393,7 @@ def identify(service, image_b64, location=None, area=None):
             token = secrets.token_urlsafe(16)
             _coll(service).update_one({'employee_id': match['id']}, {'$set': {
                 'turno_token': token, 'turno_token_exp': now + TOKEN_TTL_S, 'turno_score': match.get('score'),
+                'turno_kiosk': _session_user(service),  # solo este kiosko puede canjear el token
                 # Cuadro del reconocimiento: queda como foto de inicio/cierre del turno.
                 'turno_frame': image_b64}})
             out['turno'] = {'accion': 'pendiente', 'token': token}
@@ -397,17 +403,16 @@ def identify(service, image_b64, location=None, area=None):
 
 def registrar_turno(service, token, location=None, area=None):
     """Inicia o cierra el turno de quien `identify` reconoció (token de un uso)."""
-    if not token:
-        raise FaceError('Falta el token de la identificación')
+    token = _texto(token, 'Falta el token de la identificación')
     _validar_caseta(service, location, area)
     now = time.time()
     coll = _coll(service)
     # Consumir el token y apartar la tolerancia en un solo paso: si dos peticiones
     # llegan juntas (otro worker, otro cuadro), solo una mueve el turno.
     doc = coll.find_one_and_update(
-        {'turno_token': token, 'turno_token_exp': {'$gt': now},
+        {'turno_token': token, 'turno_token_exp': {'$gt': now}, 'turno_kiosk': _session_user(service),
          '$or': [{'turno_next': {'$exists': False}}, {'turno_next': {'$lte': now}}]},
-        {'$unset': {'turno_token': '', 'turno_token_exp': '', 'turno_score': '', 'turno_frame': ''},
+        {'$unset': {'turno_token': '', 'turno_token_exp': '', 'turno_score': '', 'turno_frame': '', 'turno_kiosk': ''},
          '$set': {'turno_next': now + TURNO_COOLDOWN_S}})
     if not doc:
         otro = coll.find_one({'turno_token': token}, {'turno_next': 1})
