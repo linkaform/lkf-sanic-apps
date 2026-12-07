@@ -13136,6 +13136,11 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
             match_query.update({"folio":folio})
         if status:
             match_query.update({f"answers.{self.incidence_fields['estatus']}": self.clean_text(status)})
+        # Visibilidad como en el historial de pases: admin ve todo, supervisor de
+        # grupo ve lo creado por sus supervisados y por el, los demas solo lo suyo.
+        user_ids = self.get_visible_user_ids(admin_ve_todo=True)
+        if user_ids is not None:
+            match_query['created_by_id'] = {'$in': user_ids} if user_ids else self.user.get('user_id')
 
         return self.facet_date_match(match_query, f"answers.{self.incidence_fields['fecha_hora_incidencia']}", dateFrom, dateTo, filterDate)
 
