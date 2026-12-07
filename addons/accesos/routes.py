@@ -3304,3 +3304,59 @@ async def post_calificar_participante(request: Request):
     response = await asyncio.to_thread(service.calificar_participante, p.get("sesion_id"), p.get("empleado_id"),
                                        p.get("calificaciones"))
     return json({"data": response}, status=200)
+
+
+# ============================================
+# Reconocimiento facial para check-in en caseta (POC, ver face_checkin.py)
+# ============================================
+from lkf_addons.accesos import face_checkin
+
+
+async def _face_call(keys, fn, *args):
+    """keys: basta una de las keys de menú para usar el endpoint (face_checkin.requiere_key)."""
+    try:
+        await asyncio.to_thread(face_checkin.requiere_key, service, *keys)
+        return json({"data": await asyncio.to_thread(fn, service, *args)}, status=200)
+    except face_checkin.FaceError as e:
+        return json({"error": str(e), "msg": [str(e)]}, status=e.status)
+
+
+@accesos_bp.post("/face/enroll")
+async def post_face_enroll(request: Request):
+    p = _ocr_payload(request)
+    return await _face_call((face_checkin.KEY_REGISTRO,), face_checkin.enroll, p.get("image_b64"), p.get("employee_id"),
+                            p.get("reset") in (True, "true", "1", 1), p.get("consent") in (True, "true", "1", 1))
+
+
+@accesos_bp.post("/face/identify")
+async def post_face_identify(request: Request):
+    p = _ocr_payload(request)
+    return await _face_call((face_checkin.KEY_KIOSKO,), face_checkin.identify, p.get("image_b64"), p.get("location"), p.get("area"))
+
+
+@accesos_bp.post("/face/turno")
+async def post_face_turno(request: Request):
+    p = _ocr_payload(request)
+    return await _face_call((face_checkin.KEY_KIOSKO,), face_checkin.registrar_turno, p.get("token"), p.get("location"), p.get("area"))
+
+
+@accesos_bp.post("/face/detect")
+async def post_face_detect(request: Request):
+    p = _ocr_payload(request)
+    return await _face_call((face_checkin.KEY_KIOSKO,), face_checkin.detect, p.get("image_b64"))
+
+
+@accesos_bp.post("/face/enrolled")
+async def post_face_enrolled(request: Request):
+    return await _face_call((face_checkin.KEY_REGISTRO,), face_checkin.enrolled)
+
+
+@accesos_bp.post("/face/forget")
+async def post_face_forget(request: Request):
+    p = _ocr_payload(request)
+    return await _face_call((face_checkin.KEY_REGISTRO,), face_checkin.forget, p.get("employee_id"))
+
+
+@accesos_bp.post("/face/employees")
+async def post_face_employees(request: Request):
+    return await _face_call((face_checkin.KEY_REGISTRO,), face_checkin.employees)
