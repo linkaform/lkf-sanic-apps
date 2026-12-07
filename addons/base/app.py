@@ -315,7 +315,40 @@ class Base(base.LKF_Base):
             setattr(self, import_as, AddonsClass(self.settings, sys_argv=self.sys_argv, use_api=self.use_api, **self.kwargs))
             if module not in self.kwargs['MODULES']:
                 self.kwargs['MODULES'].append(module)
-    
+
+    # user_id -> (expira, ids). El servicio vive todo el proceso y la lista se
+    # pide en cada pagina y en cada conteo; 2 llamadas a la API por request.
+    _visible_user_ids_cache = {}
+    VISIBLE_USER_IDS_TTL = 120
+
+    def get_visible_user_ids(self, admin_ve_todo=False):
+        """ Ids de los usuarios cuyos registros puede ver el usuario actual.
+        Admin (can_manage_users) ve a todos los usuarios de la cuenta; supervisor
+        de grupo ve a sus supervisados y a si mismo. Lista vacia = solo lo suyo.
+        Mismo criterio que lkf_addons Base.get_visible_user_ids (pases).
+        admin_ve_todo=True regresa None para el admin: sin filtro, asi tambien ve
+        lo creado por usuarios que ya no estan en la cuenta o por la API."""
+        import time
+        user_id = self.user.get('user_id')
+        cached = self._visible_user_ids_cache.get(user_id)
+        if cached and cached[0] > time.time():
+            es_admin, user_ids = cached[1]
+        else:
+            user = self.lkf_api.get_user_by_id(user_id)
+            es_admin = isinstance(user, dict) and 'can_manage_users' in (user.get('permissions') or [])
+            if es_admin:
+                user_ids = [u['id'] for u in self.lkf_api.get_all_users()]
+            else:
+                supervised = self.lkf_api.get_supervised_users()
+                if not isinstance(supervised, list) or not supervised:
+                    user_ids = []
+                else:
+                    user_ids = list({s['user_id'] for s in supervised} | {user_id})
+            self._visible_user_ids_cache[user_id] = (time.time() + self.VISIBLE_USER_IDS_TTL, (es_admin, user_ids))
+        if es_admin and admin_ve_todo:
+            return None
+        return user_ids
+
     def send_email_by_form_answers(self, data):
         answers = {}
         if isinstance(data.get('email_to'), list):
