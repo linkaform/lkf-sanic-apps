@@ -23,6 +23,7 @@ from copy import deepcopy
 from math import ceil
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from linkaform_api.request_context import submit_with_context
+import contextvars
 import urllib.parse
 from google.oauth2 import service_account
 from google.auth.transport.requests import Request
@@ -35,6 +36,13 @@ from zipfile import ZipFile
 from linkaform_api import generar_qr
 import io
 from wallet.models import Pass, Generic, Barcode, Field
+
+
+#! Marca de los registros que hace el kiosko facial a nombre de un empleado (turno y
+#! asistencia). La pone face_checkin solo durante esa llamada; cada request tiene su
+#! propio contexto, asi que no se cruza con otras peticiones.
+KIOSKO_PROP = 'kiosko_facial'
+KIOSKO_MARCA = contextvars.ContextVar('kiosko_facial_marca', default=None)
 
 
 class MyPass(Pass):
@@ -498,9 +506,7 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
             {"$project": {
                 "_id": 1,
                 "created_at": 1,
-                "created_by_id": 1,
-                "created_by_email": 1,
-                "created_by_name": 1,
+                **self.owner_fields(),
             }},
             {"$sort": {
                 "created_at": -1
@@ -703,6 +709,7 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
                 }
             },
         })
+        self.con_marca_kiosko(metadata['properties'])
         metadata.update({'answers':asistencia_answers})
         response = self.lkf_api.post_forms_answers(metadata)
         if response.get('status_code') in [200, 201, 202]:
@@ -804,6 +811,34 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
         """
         ap = guard.get(self.Employee.CONF_AREA_EMPLEADOS_AP_CAT_OBJ_ID, {}) or {}
         return self.unlist(ap.get(self.mf['id_usuario']) or ap.get(self.Employee.employee_fields['user_id_jefes']))
+
+    def con_marca_kiosko(self, properties):
+        """
+        Agrega a `properties` la marca del kiosko facial cuando el registro lo hace un
+        kiosko a nombre de un empleado. Fuera de eso no cambia nada.
+        """
+        marca = KIOSKO_MARCA.get()
+        if marca:
+            properties[KIOSKO_PROP] = dict(marca)
+        return properties
+
+    def owner_match(self, user_id):
+        """
+        Filtro de Mongo para "registro de este usuario": lo creo el, o lo creo un kiosko
+        facial a su nombre (properties.kiosko_facial.user_id). Acepta un id o una lista.
+        Los registros sin marca se filtran igual que antes (por created_by_id).
+        """
+        value = {'$in': list(user_id)} if isinstance(user_id, (list, tuple, set)) else user_id
+        return {'$or': [{'created_by_id': value}, {f'properties.{KIOSKO_PROP}.user_id': value}]}
+
+    def owner_fields(self):
+        """Proyeccion del dueno real: el empleado de la marca del kiosko o, si no hay marca, quien lo creo."""
+        marca = f'$properties.{KIOSKO_PROP}'
+        return {
+            'created_by_id': {'$ifNull': [f'{marca}.user_id', '$created_by_id']},
+            'created_by_name': {'$ifNull': [f'{marca}.name', '$created_by_name']},
+            'created_by_email': {'$ifNull': [f'{marca}.email', '$created_by_email']},
+        }
 
     def roles_to_grupo_roles(self, roles):
         """Arma el grupo repetitivo `grupo_roles` a partir de una lista de nombres de rol."""
@@ -918,6 +953,7 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
                 self.checkin_fields['fotografia_inicio_turno']: fotografia
             })
 
+        self.con_marca_kiosko(data['properties'])
         resp_create = self.lkf_api.post_forms_answers(data)
         #TODO agregar nombre del Guardia Quien hizo el checkin
         if resp_create.get('status_code') == 201:
@@ -6821,7 +6857,7 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
                 f"answers.{self.Employee.CONF_AREA_EMPLEADOS_CAT_OBJ_ID}.{self.f['location']}": location,
                 f"answers.{self.Employee.CONF_AREA_EMPLEADOS_CAT_OBJ_ID}.{self.f['area']}": area,
                 f"answers.{self.f['fecha_cierre_turno']}": {"$exists": False},
-                "created_by_id": guard,
+                **self.owner_match(guard),
             }},
             {"$sort": {"created_at": -1}},
             {"$project": {
@@ -7312,7 +7348,7 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
             {"$match": {
                 "deleted_at": {"$exists": False},
                 "form_id": self.REGISTRO_ASISTENCIA,
-                "created_by_id": {"$in": guardias_dentro},
+                **self.owner_match(guardias_dentro),
                 f"answers.{self.f['start_shift']}": {"$exists": True},
                 f"answers.{self.f['end_shift']}": {"$exists": False}
             }},
@@ -8749,6 +8785,10 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
                     empl_cat[self.f['user_id_b']] = [(guard.get('usuario_id', [])[0]),]
                 else:
                     empl_cat[self.f['user_id_b']] = [guard.get('user_id', guard.get('user_id_id')),]
+                #! Hay formas (p. ej. josepato) cuyo catalogo de guardias trae el id en `id_usuario`
+                #! (asi lo escribe legacy) y no en user_id_b: LinkaForm descarta el campo que la
+                #! forma no tiene y el guardia quedaba sin id (guard_user_id acepta cualquiera).
+                empl_cat[self.mf['id_usuario']] = empl_cat[self.f['user_id_b']]
                 guard_data = {
                         self.Employee.CONF_AREA_EMPLEADOS_AP_CAT_OBJ_ID : empl_cat,
                         self.checkin_fields['checkin_position']:'guardiad_de_apoyo',
@@ -12029,7 +12069,7 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
 
         unwind_query = {f"answers.{self.f['guard_group']}.{self.Employee.CONF_AREA_EMPLEADOS_AP_CAT_OBJ_ID}.{self.f['user_id_jefes']}": {"$exists":True}}
         if as_shift:
-            match_query.update({'created_by_id':user_id})
+            match_query.update(self.owner_match(user_id))
             query = [
                 {'$match': match_query },
                 {'$sort':{'created_at':-1}},
@@ -15379,7 +15419,7 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
             {"$match": {
                 "deleted_at": {"$exists": False},
                 "form_id": self.REGISTRO_ASISTENCIA,
-                "created_by_id": user_id,
+                **self.owner_match(user_id),
             }},
             {"$sort": {"created_at": -1}},
             {"$limit": 1},
@@ -21856,9 +21896,7 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
             }},
             {"$project": {
                 "_id": 0,
-                "created_by_id": 1,
-                "created_by_name": 1,
-                "created_by_email": 1
+                **self.owner_fields(),
             }}
         ]
         response = self.format_cr(self.cr.aggregate(query))
