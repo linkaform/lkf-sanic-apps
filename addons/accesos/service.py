@@ -19335,8 +19335,11 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
         # 'inspeccion_materiales' es un toggle aparte (no una etapa del kanban): si carga/
         # descarga es solo informativa, esto controla si además exige inspeccionar cantidad
         # física de materiales antes de dejar avanzar a inspección de salida.
+        # 'desglose_materiales' es sub-toggle de inspeccion_materiales: si se pide
+        # el desglose de empaque antes de capturar cantidades físicas.
         etapas_activas = (data or {}).get('etapas_activas') or [
             'inspeccion_de_entrada', 'carga_/_descarga', 'inspeccion_salida', 'inspeccion_materiales',
+            'desglose_materiales',
         ]
         # Kanban View: qué columnas del kanban se muestran para esta cuenta — es
         # puramente visual, no afecta el flujo/estatus real de la bitácora (a
