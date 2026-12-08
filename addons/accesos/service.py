@@ -15281,12 +15281,11 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
             if cambiados and not conservar_datos:
                 return {'status_code': 403, 'type': 'error',
                         'msg': 'Solo quien creó la incidencia o un administrador puede editar sus datos.', 'data': {}}
-            # patch_forms_answers reemplaza el registro completo: los datos se mandan como estaban.
-            for k in data_incidences:
-                if k not in self.INCIDENCIA_CAMPOS_LIBRES and k in antes:
-                    data_incidences[k] = antes[k]
-            if 'incidente' in data_incidences:
-                data_incidences['incidente'] = antes.get('incidencia')
+            # patch_forms_answers reemplaza el registro completo: los datos se mandan como
+            # estaban y una llave que la incidencia no trae no se acepta.
+            data_incidences = {k: (v if k in self.INCIDENCIA_CAMPOS_LIBRES else antes[k])
+                               for k, v in data_incidences.items()
+                               if k in self.INCIDENCIA_CAMPOS_LIBRES or k in antes}
         answers = {}
         # answers[self.incidence_fields['estatus']]="abierto"
         for key, value in data_incidences.items():
