@@ -886,6 +886,8 @@ class AccesosModel(Base):
             'puesto':'68d6efb0a209c0144d6c3761',
             'reporta_incidencia': '62c5ff407febce07043024dd',
             'reporta_incidencia_catalog': f"{self.Employee.CONF_AREA_EMPLEADOS_CAT_OBJ_ID}",
+            # Usuario que atiende la incidencia (2612-1774); sus subcampos son los de mf.
+            'asignado_a_catalog': f"{self.USUARIOS_OBJ_ID}",
             'responsable': '688bbddbd40db062d0718630',
             'responsable_accion':'66ec69a914bf1142b6a024e2',
             'responsable_que_entrega': '688bb6ca2f094c5555b2097b',

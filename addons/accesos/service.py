@@ -9549,6 +9549,10 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
                     self.incidence_fields['area_incidencia']:data_incidences['area_incidencia']}
             elif key == 'reporta_incidencia':
                 answers[self.incidence_fields['reporta_incidencia_catalog']] = {self.incidence_fields['reporta_incidencia']:value}
+            elif key == 'asignado_a_id':
+                asignado = self._asignado_answer(value)
+                if asignado:
+                    answers[self.incidence_fields['asignado_a_catalog']] = asignado
             elif key == 'personas_involucradas_incidencia':
                 personas = data_incidences.get('personas_involucradas_incidencia',[])
                 if personas:
@@ -10795,6 +10799,7 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
         'area_incidencia': 'el área',
         'fecha_hora_incidencia': 'la fecha y hora',
         'reporta_incidencia': 'quién reporta',
+        'asignado_a': 'a quién está asignada',
         'comentario_incidencia': 'la descripción',
         'prioridad_incidencia': 'la gravedad',
         'dano_incidencia': 'el daño',
@@ -10811,6 +10816,34 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
         if self.get_visible_user_ids(admin_ve_todo=True) is None:
             return {'$literal': True}
         return {'$eq': ['$created_by_id', self.user.get('user_id')]}
+
+    def catalogo_usuarios_incidencias(self):
+        """ Usuarios que se pueden asignar a una incidencia (catálogo Usuarios), por nombre. """
+        usuarios = []
+        for r in self.lkf_api.search_catalog(self.USUARIOS_ID, {'selector': {}, 'limit': 5000}) or []:
+            uid, nombre = self.unlist(r.get(self.mf['id_usuario'])), r.get(self.mf['nombre_usuario'])
+            if uid and nombre:
+                usuarios.append({'id': uid, 'nombre': nombre})
+        return sorted(usuarios, key=lambda u: str(u['nombre']).lower())
+
+    def _asignado_answer(self, user_id):
+        """ Respuesta del catálogo Usuarios para "Asignado a" (2612-1774). None
+        si no viene o el usuario no está en el catálogo: el campo queda vacío. """
+        try:
+            user_id = int(self.unlist(user_id))
+        except (TypeError, ValueError):
+            return None
+        mf = self.mf
+        encontrados = self.lkf_api.search_catalog(
+            self.USUARIOS_ID, {'selector': {'answers': {mf['id_usuario']: user_id}}, 'limit': 1}) or []
+        r = encontrados[0] if isinstance(encontrados, list) and encontrados else None
+        if not r:
+            return None
+        return {
+            mf['nombre_usuario']: r.get(mf['nombre_usuario'], ''),
+            mf['id_usuario']: [user_id],
+            mf['email_visita_a']: [self.unlist(r.get(mf['email_visita_a'])) or ''],
+        }
 
     def _incidencia_formateada(self, folio=None, record_id=None):
         """ La incidencia como la regresa get_list_incidences (llaves del front),
@@ -13294,6 +13327,10 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
                 'created_at': '$created_at',
                 'puede_editar': self._puede_editar_incidencia_match(),
                 'reporta_incidencia': f"$answers.{self.incidence_fields['reporta_incidencia_catalog']}.{self.incidence_fields['reporta_incidencia']}",
+                'asignado_a': f"$answers.{self.incidence_fields['asignado_a_catalog']}.{self.mf['nombre_usuario']}",
+                'asignado_a_id': {'$let': {
+                    'vars': {'v': f"$answers.{self.incidence_fields['asignado_a_catalog']}.{self.mf['id_usuario']}"},
+                    'in': {'$cond': [{'$isArray': '$$v'}, {'$arrayElemAt': ['$$v', 0]}, '$$v']}}},
                 'fecha_hora_incidencia':f"$answers.{self.incidence_fields['fecha_hora_incidencia']}",
                 'ubicacion_incidencia': f"$answers.{self.incidence_fields['ubicacion_incidencia_catalog']}.{self.incidence_fields['ubicacion_incidencia']}",
                 'area_incidencia': f"$answers.{self.incidence_fields['area_incidencia_catalog']}.{self.incidence_fields['area_incidencia']}",
@@ -14989,6 +15026,7 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
         #     incidencia_nuevo_grupo_con_ids.append(incidencia)
         incidencia_seg = {
             "reporta_incidencia": incidence_selected.get('reporta_incidencia', {}),
+            "asignado_a_id": incidence_selected.get('asignado_a_id'),
             "fecha_hora_incidencia": incidence_selected.get('fecha_hora_incidencia', ''),
             "ubicacion_incidencia": incidence_selected.get('ubicacion_incidencia', ''),
             "area_incidencia": incidence_selected.get('area_incidencia', ''),
@@ -15040,6 +15078,10 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
                     self.incidence_fields['area_incidencia']:incidencia_seg['area_incidencia']}
             elif  key == 'reporta_incidencia':
                 answers[self.incidence_fields['reporta_incidencia_catalog']] = {self.incidence_fields['reporta_incidencia']:value}
+            elif key == 'asignado_a_id':
+                asignado = self._asignado_answer(value)
+                if asignado:
+                    answers[self.incidence_fields['asignado_a_catalog']] = asignado
             elif key == 'personas_involucradas_incidencia':
                 personas = incidencia_seg.get('personas_involucradas_incidencia',[])
                 if personas:
@@ -15276,7 +15318,7 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
             data_incidences = dict(data_incidences)
             if 'incidente' in data_incidences and 'incidencia' not in data_incidences:
                 data_incidences['incidencia'] = data_incidences['incidente']
-            cambiados = [k for k in self.HISTORIAL_CAMPOS_DATOS
+            cambiados = [k for k in (*self.HISTORIAL_CAMPOS_DATOS, 'asignado_a_id')
                          if k in data_incidences and texto(data_incidences[k]) != texto(antes.get(k))]
             if cambiados and not conservar_datos:
                 return {'status_code': 403, 'type': 'error',
@@ -15286,6 +15328,10 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
             data_incidences = {k: (v if k in self.INCIDENCIA_CAMPOS_LIBRES else antes[k])
                                for k, v in data_incidences.items()
                                if k in self.INCIDENCIA_CAMPOS_LIBRES or k in antes}
+        # Quien no manda el asignado (la app aún no lo conoce) lo conserva: el
+        # patch reemplaza el registro completo.
+        if 'asignado_a_id' not in data_incidences and antes.get('asignado_a_id'):
+            data_incidences = {**data_incidences, 'asignado_a_id': antes['asignado_a_id']}
         answers = {}
         # answers[self.incidence_fields['estatus']]="abierto"
         for key, value in data_incidences.items():
@@ -15313,6 +15359,10 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
                     self.incidence_fields['area_incidencia']:data_incidences['area_incidencia']}
             elif  key == 'reporta_incidencia':
                 answers[self.incidence_fields['reporta_incidencia_catalog']] = {self.incidence_fields['reporta_incidencia']:value}
+            elif key == 'asignado_a_id':
+                asignado = self._asignado_answer(value)
+                if asignado:
+                    answers[self.incidence_fields['asignado_a_catalog']] = asignado
             elif key == 'personas_involucradas_incidencia':
                 personas = data_incidences.get('personas_involucradas_incidencia',[])
                 if personas:

@@ -1102,6 +1102,10 @@ async def get_catalogo_area_empleado_incidencias(request: Request):
     records = service.catalogo_config_area_empleado(bitacora='Incidencias', location=location)
     return json({"data": records}, status=200)
 
+@accesos_bp.get("/catalogo_usuarios_incidencias")
+async def get_catalogo_usuarios_incidencias(request: Request):
+    return json({"data": service.catalogo_usuarios_incidencias()}, status=200)
+
 @accesos_bp.get("/catalogo_incidencias_plano")
 async def get_catalogo_incidencias_plano(request: Request):
     return json({"data": service.catalogo_incidencias_plano()}, status=200)
