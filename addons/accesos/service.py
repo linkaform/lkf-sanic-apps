@@ -10801,6 +10801,17 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
         'notificacion_incidencia': 'la notificación',
     }
 
+    # Lo que cualquiera que ve la incidencia puede seguir moviendo; el resto son
+    # los datos, que solo cambia quien la creó o un admin (2612-1773).
+    INCIDENCIA_CAMPOS_LIBRES = ('estatus', 'seguimientos_incidencia',
+                                'afectacion_patrimonial_incidencia', 'acciones_correctivas_incidencia')
+
+    def _puede_editar_incidencia_match(self):
+        """ Expresión de $project: True si el usuario es admin o creó la incidencia. """
+        if self.get_visible_user_ids(admin_ve_todo=True) is None:
+            return {'$literal': True}
+        return {'$eq': ['$created_by_id', self.user.get('user_id')]}
+
     def _incidencia_formateada(self, folio=None, record_id=None):
         """ La incidencia como la regresa get_list_incidences (llaves del front),
         para comparar antes y después de un guardado. None si no se encuentra. """
@@ -13281,6 +13292,7 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
         project = {
                 'folio': '$folio',
                 'created_at': '$created_at',
+                'puede_editar': self._puede_editar_incidencia_match(),
                 'reporta_incidencia': f"$answers.{self.incidence_fields['reporta_incidencia_catalog']}.{self.incidence_fields['reporta_incidencia']}",
                 'fecha_hora_incidencia':f"$answers.{self.incidence_fields['fecha_hora_incidencia']}",
                 'ubicacion_incidencia': f"$answers.{self.incidence_fields['ubicacion_incidencia_catalog']}.{self.incidence_fields['ubicacion_incidencia']}",
@@ -15248,12 +15260,33 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
         transcurrido = datetime.now(timezone.utc) - creada
         return {campo: self._texto_duracion(transcurrido.total_seconds())}
 
-    def update_incidence(self, data_incidences, folio):
+    def update_incidence(self, data_incidences, folio, conservar_datos=False):
         '''
-            Realiza una actualización sobre cualquier nota, actualizando imagenes, status etc
+            Realiza una actualización sobre cualquier nota, actualizando imagenes, status etc.
+            Los datos solo los cambia quien la creó o un admin: a los demás se les
+            rechaza el cambio, o con conservar_datos (sync de la app) se guardan
+            como ya estaban y solo pasa lo demás.
         '''
-        # Versión de antes, para el historial de cambios.
+        # Versión de antes, para el historial de cambios y el permiso.
         antes = self._incidencia_formateada(folio=folio)
+        if not antes:
+            return {'status_code': 404, 'type': 'error', 'msg': 'No se encontró la incidencia o no tienes acceso a ella.', 'data': {}}
+        if not antes.get('puede_editar'):
+            texto = lambda v: self._historial_texto(v).lower()
+            data_incidences = dict(data_incidences)
+            if 'incidente' in data_incidences and 'incidencia' not in data_incidences:
+                data_incidences['incidencia'] = data_incidences['incidente']
+            cambiados = [k for k in self.HISTORIAL_CAMPOS_DATOS
+                         if k in data_incidences and texto(data_incidences[k]) != texto(antes.get(k))]
+            if cambiados and not conservar_datos:
+                return {'status_code': 403, 'type': 'error',
+                        'msg': 'Solo quien creó la incidencia o un administrador puede editar sus datos.', 'data': {}}
+            # patch_forms_answers reemplaza el registro completo: los datos se mandan como estaban.
+            for k in data_incidences:
+                if k not in self.INCIDENCIA_CAMPOS_LIBRES and k in antes:
+                    data_incidences[k] = antes[k]
+            if 'incidente' in data_incidences:
+                data_incidences['incidente'] = antes.get('incidencia')
         answers = {}
         # answers[self.incidence_fields['estatus']]="abierto"
         for key, value in data_incidences.items():
@@ -22176,7 +22209,7 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
             return record_data
         elif folio:
             folio = folio.get('folio', '')
-            response = self.update_incidence(payload, folio)
+            response = self.update_incidence(payload, folio, conservar_datos=True)
         else:
             payload.update({'record_id': record_id})
             response = self.create_incidence(payload)
