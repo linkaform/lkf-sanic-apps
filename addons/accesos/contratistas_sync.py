@@ -102,14 +102,19 @@ def _juntar_comentarios(f, mios, llegan):
         topes = (("comentario_autor", 200), ("comentario_fecha", 40), ("comentario_texto", MAX_COMENTARIO))
         return {f[k]: str(c.get(f[k]) or "")[:n] for k, n in topes}
 
-    vistos, out = set(), []
-    nuevos = [limpio(c) for c in (llegan or []) if isinstance(c, dict)]
-    for c in [c for c in (mios or []) if isinstance(c, dict)] + nuevos:
-        k = (c.get(f["comentario_autor"]), c.get(f["comentario_fecha"]), c.get(f["comentario_texto"]))
-        if k not in vistos:
-            vistos.add(k)
+    def clave(c):
+        return (c.get(f["comentario_autor"]), c.get(f["comentario_fecha"]), c.get(f["comentario_texto"]))
+
+    out = [c for c in (mios or []) if isinstance(c, dict)]
+    vistos = {clave(c) for c in out}
+    # Lo de la otra cuenta nunca desplaza lo propio: solo entra hasta el tope.
+    for c in (limpio(c) for c in (llegan or []) if isinstance(c, dict)):
+        if len(out) >= MAX_COMENTARIOS:
+            break
+        if clave(c) not in vistos:
+            vistos.add(clave(c))
             out.append(c)
-    return out[-MAX_COMENTARIOS:]
+    return out
 
 
 class SyncError(Exception):
