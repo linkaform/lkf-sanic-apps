@@ -14,7 +14,8 @@ requerimientos").
 - Los requerimientos asignados a la relación generan filas con contrato vacío.
 - Los homologados en el mapeo del contrato (ME-13) cuentan como de sus servicios.
 - Periodos: único / por vigencia = una fila "unico"; por periodo = los
-  periodos del año en curso dentro de la vigencia del sujeto.
+  periodos del año en curso dentro de la vigencia del sujeto (o los de su
+  primer año, si el contrato empieza en un año futuro).
 - Sincroniza por diferencia: crea lo nuevo, actualiza lo que cambió y borra
   lo que ya no aplica (renglón o empleado quitado, contrato cancelado).
 - Recalcula los % y el estatus del contrato, y el % de la relación.
@@ -195,10 +196,12 @@ class CumplimientoMixin:
         a = rec.get("answers") or {}
         if a.get(fc["estatus_manual"]) == opt("Cancelado"):
             return []
-        anio = self._ctr_hoy().year
         ini, fin = _fecha(a.get(fc["inicio"])), _fecha(a.get(fc["fin"]))
         if not ini or not fin:
             return []
+        # Un contrato que empieza en un año futuro pide desde ya los periodos
+        # de su primer año (salen Por transcurrir / En plazo).
+        anio = max(self._ctr_hoy().year, ini.year)
         y0, y1 = date(anio, 1, 1), date(anio, 12, 31)
         base = {
             "relacion": {"id": str(a.get(fc["relacion_id"]) or ""), "nombre": a.get(fc["relacion"]) or ""},

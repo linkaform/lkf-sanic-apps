@@ -33,6 +33,7 @@ import base64
 import hashlib
 import json
 import os
+import threading
 
 import requests
 from bson import ObjectId
@@ -65,12 +66,55 @@ PROPS = {
 
 ID_NO_UNICO = 8
 
+# Los sync de documentos corren en un hilo para no tener al usuario esperando a
+# la otra cuenta (cada llamada por el runner tarda 10-20 s y Sanic corta a los
+# 60 s). Un candado los pone en fila: el estado que llega es el último que se leyó.
+_SYNC_FILA = threading.Lock()
+
 # Datos de identidad y conexión que nunca se heredan de la config global.
 _PROPIOS = (
     "USERNAME", "APIKEY", "API_KEY", "PASS", "JWT_KEY", "APIKEY_JWT_KEY",
     "USER_ID", "ACCOUNT_ID", "USER", "MONGODB_USER", "MONGODB_PASSWORD",
     "MONGO_URI", "MONGO_CR",
 )
+
+
+def detalle_error(j, texto=""):
+    """Mensaje legible de la respuesta de error de la otra cuenta: el de su
+    LKFException (`error.exception.msg`) si viene, si no lo que traiga."""
+    err = (j or {}).get("error") or (j or {}).get("exception")
+    exc = err.get("exception", err) if isinstance(err, dict) else None
+    msg = exc.get("msg") if isinstance(exc, dict) else None
+    if msg:
+        return " ".join(str(m) for m in (msg if isinstance(msg, list) else [msg]))
+    return str(err or texto[:300])
+
+
+# Límites de lo que manda la otra cuenta (mismo tope que comment_documento).
+MAX_COMENTARIO = 2000
+MAX_COMENTARIOS = 500
+
+
+def _juntar_comentarios(f, mios, llegan):
+    """Hilo de comentarios de las dos cuentas, sin repetir y en orden. De lo que
+    llega solo se toman autor, fecha y texto, recortados."""
+    def limpio(c):
+        topes = (("comentario_autor", 200), ("comentario_fecha", 40), ("comentario_texto", MAX_COMENTARIO))
+        return {f[k]: str(c.get(f[k]) or "")[:n] for k, n in topes}
+
+    def clave(c):
+        return (c.get(f["comentario_autor"]), c.get(f["comentario_fecha"]), c.get(f["comentario_texto"]))
+
+    out = [c for c in (mios or []) if isinstance(c, dict)]
+    vistos = {clave(c) for c in out}
+    # Lo de la otra cuenta nunca desplaza lo propio: solo entra hasta el tope.
+    for c in (limpio(c) for c in (llegan or []) if isinstance(c, dict)):
+        if len(out) >= MAX_COMENTARIOS:
+            break
+        if clave(c) not in vistos:
+            vistos.add(clave(c))
+            out.append(c)
+    return out
 
 
 class SyncError(Exception):
@@ -232,8 +276,7 @@ class LlamadaRemota:
         except ValueError:
             j = {}
         if r.status_code >= 400 or not j.get("success", True) or j.get("error"):
-            detalle = j.get("error") or j.get("exception") or r.text[:300]
-            raise SyncError(f"La cuenta {self.cuenta} rechazó {op}: {str(detalle)[:400]}", j)
+            raise SyncError(f"La cuenta {self.cuenta} rechazó {op}: {detalle_error(j, r.text)[:400]}", j)
         data = ((j.get("response") or {}).get("data")) if "response" in j else j.get("data")
         if isinstance(data, dict) and data.get("error"):  # opción que el script no conoce
             raise SyncError(f"La cuenta {self.cuenta} rechazó {op}: {str(data['error'])[:300]}", j)
@@ -445,7 +488,9 @@ class SyncContratosMixin:
             return None
         return self.sync_llamar(con, "decision_documento", {
             "documento_id": str(documento_id), "aprobacion": aprobacion,
-            "version": len(a.get(f["versiones"]) or [])})
+            "version": len(a.get(f["versiones"]) or []),
+            # El cliente explica su decisión en el hilo (comment_documento).
+            "comentarios": a.get(f["comentarios"]) or []})
 
     def _sync_seguro(self, fn, *args, **kw):
         try:
@@ -454,31 +499,45 @@ class SyncContratosMixin:
             print(f"[sync] {fn.__name__}{args} no se pudo mandar: {e}")
             return {"error": str(e)[:300]}
 
+    def _sync_en_fondo(self, *pasos):
+        """Corre los pasos (fn, args, kw) en un hilo, en orden y uno a la vez
+        entre requests. Igual que antes, si la otra cuenta falla solo queda en
+        el log (los reintentos siguen pendientes)."""
+        def correr():
+            with _SYNC_FILA:
+                for fn, args, kw in pasos:
+                    self._sync_seguro(fn, *args, **kw)
+
+        threading.Thread(target=correr, daemon=True).start()
+
     def upload_documento(self, documento):
         out = super().upload_documento(documento)
-        self._sync_seguro(self.sync_documento, str(out.get("id")))
+        self._sync_en_fondo((self.sync_documento, (str(out.get("id")),), {}))
         return out
 
     def review_documento(self, documento_id, decision, motivo=""):
         out = super().review_documento(documento_id, decision, motivo)
-        self._sync_seguro(self.sync_decision_documento, str(documento_id))
+        self._sync_en_fondo((self.sync_decision_documento, (str(documento_id),), {}))
         return out
 
     def comment_documento(self, documento_id, texto):
         out = super().comment_documento(documento_id, texto)
-        self._sync_seguro(self.sync_documento, str(documento_id))
+        # Dueño: manda el documento a sus clientes. Cliente: regresa su
+        # decisión con el hilo. Solo una de las dos aplica (la otra no hace nada).
+        self._sync_en_fondo((self.sync_documento, (str(documento_id),), {}),
+                            (self.sync_decision_documento, (str(documento_id),), {}))
         return out
 
     def update_compartido_documento(self, documento_id, compartido_con):
         out = super().update_compartido_documento(documento_id, compartido_con)
-        self._sync_seguro(self.sync_documento, str(documento_id))
+        self._sync_en_fondo((self.sync_documento, (str(documento_id),), {}))
         return out
 
     def delete_documento(self, documento_id):
         rec = self._ctr_get(self.DOCUMENTOS_FORM, documento_id) if self.DOCUMENTOS_FORM else None
         out = super().delete_documento(documento_id)
         if rec:
-            self._sync_seguro(self.sync_documento, str(documento_id), borrado=rec.get("answers") or {})
+            self._sync_en_fondo((self.sync_documento, (str(documento_id),), {"borrado": rec.get("answers") or {}}))
         return out
 
     # -------------------------------------------------- lado que recibe (entrada)
@@ -688,19 +747,15 @@ class SyncContratosMixin:
                    f["aprobacion_decision"]: _opt("Pendiente")}
         x[f["aprobaciones"]] = [mia]
         # Comentarios: se juntan los de las dos cuentas (sin repetir).
-        vistos, comentarios = set(), []
-        for c in list(ea.get(f["comentarios"]) or []) + list(x.get(f["comentarios"]) or []):
-            k = (c.get(f["comentario_autor"]), c.get(f["comentario_fecha"]), c.get(f["comentario_texto"]))
-            if k not in vistos:
-                vistos.add(k)
-                comentarios.append(c)
-        x[f["comentarios"]] = comentarios
+        x[f["comentarios"]] = _juntar_comentarios(f, ea.get(f["comentarios"]), x.get(f["comentarios"]))
         x[f["estatus"]] = _opt(yo._doc_estatus(x))
         accion = yo.sync_yo_remoto().upsert(yo.DOCUMENTOS_FORM, documento_id, x, "sync_documento")
         yo._doc_recalcular(dueno_id, {cliente_id})
         return {"documento": documento_id, "accion": accion}
 
     def _sync_in_decision_documento(self, yo, relacion_id, p):
+        from .contratistas_documentos import DECISIONES
+
         f = self.ctr_f["documentos_de_cumplimiento"]
         fr = self.ctr_f["relaciones_entre_empresas"]
         documento_id = str(p.get("documento_id") or "")
@@ -724,13 +779,23 @@ class SyncContratosMixin:
         campos = ("aprobacion_decision", "aprobacion_revisor", "aprobacion_fecha", "aprobacion_motivo")
         nueva = {f["aprobacion_cliente_id"]: cliente_id, f["aprobacion_cliente"]: compartido[cliente_id],
                  **{f[k]: llega.get(f[k]) for k in campos if llega.get(f[k]) is not None}}
+        if f["aprobacion_motivo"] in nueva:
+            nueva[f["aprobacion_motivo"]] = str(nueva[f["aprobacion_motivo"]])[:MAX_COMENTARIO]
         a[f["aprobaciones"]] = [x for x in a.get(f["aprobaciones"]) or []
                                 if str(x.get(f["aprobacion_cliente_id"]) or "") != cliente_id] + [nueva]
+        a[f["comentarios"]] = _juntar_comentarios(f, a.get(f["comentarios"]), p.get("comentarios"))
         estatus = yo._doc_estatus(a)
         a[f["estatus"]] = _opt(estatus)
         if versiones:
             ultima = dict(versiones[-1])
             ultima[f["version_estatus"]] = _opt(estatus)
+            # Igual que review_documento en la cuenta del cliente: el motivo del
+            # rechazo queda en la versión, que es lo que ve el contratista.
+            motivo = str(llega.get(f["aprobacion_motivo"]) or "").strip()[:MAX_COMENTARIO]
+            if label(DECISIONES, llega.get(f["aprobacion_decision"])) == "Rechazado" and motivo:
+                ultima[f["version_motivo_rechazo"]] = motivo
+            else:
+                ultima.pop(f["version_motivo_rechazo"], None)
             versiones[-1] = ultima
             a[f["versiones"]] = versiones
         yo._ctr_patch(yo.DOCUMENTOS_FORM, documento_id, a, "sync_decision_documento")
