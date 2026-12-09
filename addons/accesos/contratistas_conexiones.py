@@ -35,7 +35,17 @@ import pytz
 import requests
 from bson import ObjectId
 
-from .contratistas_sync import SCRIPT_SYNC, ROLES, ESTADOS_CONEXION, SyncError, label, sync_cifrar, sync_descifrar, _opt
+from .contratistas_sync import (
+    ESTADOS_CONEXION,
+    ROLES,
+    SCRIPT_SYNC,
+    SyncError,
+    _opt,
+    detalle_error,
+    label,
+    sync_cifrar,
+    sync_descifrar,
+)
 
 SCRIPT_CONEXIONES = "conexiones_sdk.py"
 VIGENCIA_TOKEN = timedelta(days=7)
@@ -241,6 +251,34 @@ class ConexionesMixin:
                 "contratista": ra.get(fr["contratista"]) or "",
                 "llave": _x25519_publica(self._cnx_privada(a.get(fx["token_hash"])))}
 
+    def _cnx_otra_relacion_conectada(self, rel, cuenta):
+        """Folio de otra relación del mismo cliente ya conectada (Aceptada o
+        Suspendida) con `cuenta`, o None.
+
+        Una cuenta de contratista tiene una sola empresa propia: dos relaciones
+        del mismo cliente con esa cuenta quedan allá como el mismo par
+        cliente/contratista, y el sync no sabe por cuál mandar contratos y
+        documentos (hallazgo 1 del ensayo del 2026-12-08). Aquí la cuenta puede
+        estar como otra empresa (la que ya tiene `cuenta_id`) o como la misma
+        empresa en otra relación."""
+        fx, fr, fe = (self.ctr_f[k] for k in ("conexiones_entre_cuentas", "relaciones_entre_empresas", "empresas"))
+        ra = rel.get("answers") or {}
+        empresas = {str(ra.get(fr["contratista_id"]) or "")}
+        empresas |= {str(e["_id"]) for e in self._ctr_find(self.EMPRESAS_FORM, {f"answers.{fe['cuenta_id']}": cuenta})}
+        empresas.discard("")
+        otras = self._ctr_find(self.RELACIONES_FORM, {
+            f"answers.{fr['cliente_id']}": str(ra.get(fr["cliente_id"]) or ""),
+            f"answers.{fr['contratista_id']}": {"$in": sorted(empresas)},
+        })
+        for o in otras:
+            if str(o["_id"]) == str(rel["_id"]):
+                continue
+            ca = (self._cnx_de_relacion(o["_id"]) or {}).get("answers") or {}
+            if (str(ca.get(fx["cuenta_remota"]) or "") == cuenta
+                    and label(ESTADOS_CONEXION, ca.get(fx["estado"])) in ("Aceptada", "Suspendida")):
+                return (o.get("answers") or {}).get(fr["folio"]) or str(o["_id"])
+        return None
+
     def canjear_invitacion(self, conexion_id, token, credenciales, llave):
         """Pública (con token). El contratista manda su usuario de relación; se
         entra con él para saber de qué cuenta es. Regresa el nuestro."""
@@ -268,6 +306,10 @@ class ConexionesMixin:
         if previa and previa != cuenta:
             self._cnx_error(f"Este contratista ya está registrado con la cuenta {previa}; "
                             f"la invitación no se puede aceptar desde la cuenta {cuenta}.", 409)
+        otra = self._cnx_otra_relacion_conectada(rel, cuenta)
+        if otra:
+            self._cnx_error(f"La cuenta {cuenta} ya está conectada con {ra.get(fr['cliente']) or 'este cliente'} "
+                            f"por la relación {otra}. Usa esa relación para sus contratos.", 409)
         username = _usuario(cuenta, ra.get(fr['folio']) or str(rel['_id'])[-6:])
         user_id, api_key = self.cnx_alta_usuario(username, f"Sync cuenta {cuenta} · {ra.get(fr['contratista']) or ''}")
         a.update({
@@ -308,8 +350,7 @@ class ConexionesMixin:
         except ValueError:
             j = {}
         if r.status_code >= 400 or not j.get("success", True) or j.get("error"):
-            detalle = j.get("error") or j.get("exception") or r.text[:300]
-            self._cnx_error(f"La cuenta {cuenta} rechazó la invitación: {str(detalle)[:400]}", 502)
+            self._cnx_error(f"La cuenta {cuenta} rechazó la invitación: {detalle_error(j, r.text)[:400]}", 502)
         return ((j.get("response") or {}).get("data")) if "response" in j else j.get("data")
 
     def revisar_invitacion(self, cuenta, conexion_id, token):
