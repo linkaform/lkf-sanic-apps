@@ -90,17 +90,26 @@ def detalle_error(j, texto=""):
     return str(err or texto[:300])
 
 
+# Límites de lo que manda la otra cuenta (mismo tope que comment_documento).
+MAX_COMENTARIO = 2000
+MAX_COMENTARIOS = 500
+
+
 def _juntar_comentarios(f, mios, llegan):
-    """Hilo de comentarios de las dos cuentas, sin repetir y en orden."""
+    """Hilo de comentarios de las dos cuentas, sin repetir y en orden. De lo que
+    llega solo se toman autor, fecha y texto, recortados."""
+    def limpio(c):
+        topes = (("comentario_autor", 200), ("comentario_fecha", 40), ("comentario_texto", MAX_COMENTARIO))
+        return {f[k]: str(c.get(f[k]) or "")[:n] for k, n in topes}
+
     vistos, out = set(), []
-    for c in list(mios or []) + list(llegan or []):
-        if not isinstance(c, dict):
-            continue
+    nuevos = [limpio(c) for c in (llegan or []) if isinstance(c, dict)]
+    for c in [c for c in (mios or []) if isinstance(c, dict)] + nuevos:
         k = (c.get(f["comentario_autor"]), c.get(f["comentario_fecha"]), c.get(f["comentario_texto"]))
         if k not in vistos:
             vistos.add(k)
             out.append(c)
-    return out
+    return out[-MAX_COMENTARIOS:]
 
 
 class SyncError(Exception):
@@ -765,6 +774,8 @@ class SyncContratosMixin:
         campos = ("aprobacion_decision", "aprobacion_revisor", "aprobacion_fecha", "aprobacion_motivo")
         nueva = {f["aprobacion_cliente_id"]: cliente_id, f["aprobacion_cliente"]: compartido[cliente_id],
                  **{f[k]: llega.get(f[k]) for k in campos if llega.get(f[k]) is not None}}
+        if f["aprobacion_motivo"] in nueva:
+            nueva[f["aprobacion_motivo"]] = str(nueva[f["aprobacion_motivo"]])[:MAX_COMENTARIO]
         a[f["aprobaciones"]] = [x for x in a.get(f["aprobaciones"]) or []
                                 if str(x.get(f["aprobacion_cliente_id"]) or "") != cliente_id] + [nueva]
         a[f["comentarios"]] = _juntar_comentarios(f, a.get(f["comentarios"]), p.get("comentarios"))
@@ -775,7 +786,7 @@ class SyncContratosMixin:
             ultima[f["version_estatus"]] = _opt(estatus)
             # Igual que review_documento en la cuenta del cliente: el motivo del
             # rechazo queda en la versión, que es lo que ve el contratista.
-            motivo = str(llega.get(f["aprobacion_motivo"]) or "").strip()
+            motivo = str(llega.get(f["aprobacion_motivo"]) or "").strip()[:MAX_COMENTARIO]
             if label(DECISIONES, llega.get(f["aprobacion_decision"])) == "Rechazado" and motivo:
                 ultima[f["version_motivo_rechazo"]] = motivo
             else:
