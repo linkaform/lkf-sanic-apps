@@ -21514,7 +21514,9 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
         if rondin_record and bitacora_response.get('status_code') in [200, 201, 202]:
             try:
                 rondin_record['status'] = 'received'
-                rondin_record['inbox'] = False
+                #! Solo sale del inbox al terminar; en progreso o pausado sigue en la bandeja.
+                if rondin_record.get('status_user') in ('completed', 'cancel'):
+                    rondin_record['inbox'] = False
             except Exception as e:
                 return {
                     'status_code': 409,
@@ -22144,7 +22146,7 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
             areas_formateadas=answers[self.f['areas_del_rondin']],
             data=data
         )
-        if estatus_bitacora_in_couch == 'in_progress':
+        if estatus_bitacora_in_couch in ('in_progress', 'paused'):
             answers[self.f['estatus_del_recorrido']] = 'en_proceso'
         elif estatus_bitacora_in_couch == 'completed':
             answers[self.f['estatus_del_recorrido']] = 'realizado'
@@ -22227,7 +22229,9 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
             res = self.net.patch_forms_answers(metadata)
             if res.get('status_code') == 202:
                 data['status'] = 'received'
-                data['inbox'] = False
+                #! Solo sale del inbox al terminar; en progreso o pausado sigue en la bandeja.
+                if estatus_bitacora_in_couch in ('completed', 'cancel'):
+                    data['inbox'] = False
                 cr_db.save(data)
         return res
 
