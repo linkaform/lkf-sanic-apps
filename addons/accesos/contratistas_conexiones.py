@@ -55,10 +55,12 @@ def _hash(token):
     return hashlib.sha256(str(token).encode()).hexdigest()
 
 
-def _usuario(cuenta, folio):
-    """Usuario de relación: LinkaForm solo acepta minúsculas, números, @ + . - (< 75)."""
+def _usuario(mi_cuenta, cuenta, folio):
+    """Usuario de relación: LinkaForm solo acepta minúsculas, números, @ + . - (< 75).
+    El username es único en toda la plataforma y el folio se repite entre cuentas
+    (cada cliente empieza en R-0001): por eso lleva las dos cuentas."""
     import re
-    return re.sub(r"[^a-z0-9@+.\-]", "-", f"sync-{cuenta}-{folio}".lower())[:74]
+    return re.sub(r"[^a-z0-9@+.\-]", "-", f"sync-{mi_cuenta}-{cuenta}-{folio}".lower())[:74]
 
 
 def _x25519_publica(priv):
@@ -310,7 +312,7 @@ class ConexionesMixin:
         if otra:
             self._cnx_error(f"La cuenta {cuenta} ya está conectada con {ra.get(fr['cliente']) or 'este cliente'} "
                             f"por la relación {otra}. Usa esa relación para sus contratos.", 409)
-        username = _usuario(cuenta, ra.get(fr['folio']) or str(rel['_id'])[-6:])
+        username = _usuario(self.sync_mi_cuenta(), cuenta, ra.get(fr['folio']) or str(rel['_id'])[-6:])
         user_id, api_key = self.cnx_alta_usuario(username, f"Sync cuenta {cuenta} · {ra.get(fr['contratista']) or ''}")
         a.update({
             fx["cuenta_remota"]: cuenta, fx["estado"]: _opt("Aceptada"),
@@ -388,7 +390,7 @@ class ConexionesMixin:
         if previa and label(ESTADOS_CONEXION, (previa.get("answers") or {}).get(fx["estado"])) == "Aceptada":
             self._cnx_error("Ya estás conectado con esta cuenta.", 409)
 
-        username = _usuario(cuenta, inv.get('relacion_folio') or relacion_id[-6:])
+        username = _usuario(self.sync_mi_cuenta(), cuenta, inv.get('relacion_folio') or relacion_id[-6:])
         user_id, api_key = self.cnx_alta_usuario(username, f"Sync cuenta {cuenta} · {inv.get('cliente') or ''}")
         res = self._cnx_llamar_publico(cuenta, "canjear_invitacion", {
             "conexion_id": conexion_id, "token": token, "llave": _x25519_publica(mia),
