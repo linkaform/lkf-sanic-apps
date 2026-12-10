@@ -14007,6 +14007,8 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
                 'fecha_entregado_paqueteria': f"$answers.{self.paquetes_fields['fecha_entregado_paqueteria']}",
                 'estatus_paqueteria': f"$answers.{self.paquetes_fields['estatus_paqueteria']}",
                 'entregado_a_paqueteria': f"$answers.{self.paquetes_fields['entregado_a_paqueteria']}",
+                'fotografia_entrega_paqueteria': f"$answers.{self.paquetes_fields['fotografia_entrega_paqueteria']}",
+                'firma_entrega_paqueteria': f"$answers.{self.paquetes_fields['firma_entrega_paqueteria']}",
                 'proveedor': f"$answers.{self.paquetes_fields['proveedor_cat']}.{self.paquetes_fields['proveedor']}",
                 'quien_recibe_otro': f"$answers.{self.paquetes_fields['quien_recibe_otro']}",
             }},
