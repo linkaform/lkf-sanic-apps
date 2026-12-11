@@ -92,9 +92,12 @@ class Tareas(Base):
         'status': '6b1b8c369fde6f79787f40c7',
     }
     # Form Configuración de Tareas: grupo Roles supervisores; el nombre del rol
-    # es el campo Rol del catálogo Rol de base.
+    # es el campo Rol del catálogo Rol de base y Administrador (radio 'si' | 'no')
+    # marca al rol como administrador.
     CONFIG_ROLES_GROUP = '6b1b8c369fde6f79787f40c8'
     ROL_FIELD = '6a46f2730fc4d03a90da2209'
+    ADMIN_FIELD = '6b1b8c369fde6f79787f40c9'
+    ADMIN_YES = 'si'
     # Form Configuración de Menús (base): usuario, elementos asignados y su key.
     menu_fields = {
         'user_id': '638a9a99616398d2e392a9f5',
@@ -356,53 +359,66 @@ class Tareas(Base):
 
     # ---- quién es quien llama: roles, supervisor y ubicaciones ----
 
-    def _supervisor_roles(self):
-        """ Roles que Configuración de Tareas marca como supervisor (el registro más
-        reciente de la cuenta), sin acentos ni mayúsculas. Sin registro: ninguno. """
+    def _config_roles(self):
+        """ Roles de Configuración de Tareas (el registro más reciente de la cuenta), sin acentos
+        ni mayúsculas, como (supervisores, administradores). Todo renglón es un rol supervisor; los
+        que traen Administrador = Sí son además administradores. Sin registro: ninguno. """
         form = self.config_form
         if not form:
-            return set()
+            return set(), set()
         record = self.cr.find_one({'form_id': form, 'deleted_at': {'$exists': False}},
                                   {'answers': 1}, sort=[('_id', -1)])
         group = ((record or {}).get('answers') or {}).get(self.CONFIG_ROLES_GROUP) or []
-        roles = set()
+        supervisors, admins = set(), set()
         for item in group:
-            block = (item or {}).get(self.roles_obj_id) or {}
+            item = item if isinstance(item, dict) else {}
+            block = item.get(self.roles_obj_id) or {}
             role = self._one(block.get(self.ROL_FIELD)) if isinstance(block, dict) else ''
-            if role:
-                roles.add(self._norm(role))
-        return roles
+            if not role:
+                continue
+            supervisors.add(self._norm(role))
+            if self._norm(self._one(item.get(self.ADMIN_FIELD))) == self.ADMIN_YES:
+                admins.add(self._norm(role))
+        return supervisors, admins
+
+    def _supervisor_roles(self):
+        """ Roles que Configuración de Tareas marca como supervisor (los administradores incluidos). """
+        return self._config_roles()[0]
 
     def _actor(self):
         """ Quien llama y qué supervisa. Se calcula una vez por petición.
-        is_supervisor: tiene un rol de "Roles supervisores" o un rol administrativo.
+        is_admin: tiene un rol que Configuración de Tareas marca como administrador.
+        is_supervisor: tiene un rol de "Roles supervisores" (el administrador es uno).
         locations: sus ubicaciones en Configuración de áreas y empleados.
-        scope: de cada ubicación, si puede escribir y en qué áreas (ver _scope). Un
-        supervisor ve las tareas de ese alcance y solo de ese. """
+        scope: de cada ubicación, si puede escribir y en qué áreas (ver _scope); al administrador
+        no le aplica el límite de áreas. Un supervisor ve las tareas de ese alcance y solo de ese. """
         uid = self._caller_id()
         permisos = self.Employee.get_ubicaciones_permitidas(
             user_id=uid, username=(self.user or {}).get('username'))
         roles = self.Employee.get_roles_usuario(uid)
-        admin = self.Employee.es_rol_administrativo(roles=roles)
-        supervisor = admin
-        if roles and not admin:
-            supervisor = bool(self._supervisor_roles() & {self._norm(r) for r in roles})
+        mine = {self._norm(r) for r in roles}
+        supervisor_roles, admin_roles = self._config_roles()
+        admin = bool(mine & admin_roles)
+        # Los administradores son renglones de la misma lista (ver _config_roles): también supervisan.
+        supervisor = bool(mine & supervisor_roles)
         return {'user_id': uid, 'roles': roles, 'is_admin': admin, 'is_supervisor': supervisor,
-                'locations': sorted(permisos), 'scope': self._scope(permisos)}
+                'locations': sorted(permisos), 'scope': self._scope(permisos, all_areas=admin)}
 
     @staticmethod
-    def _scope(permisos):
+    def _scope(permisos, all_areas=False):
         """ Alcance por ubicación, de lo que entrega get_ubicaciones_permitidas:
         {ubicación: {'write': bool, 'areas': None | [áreas]}}.
         write: falso si todos sus renglones de la ubicación son de solo lectura.
         areas: None = toda la ubicación (sin límite de áreas); una lista = solo esas.
+        all_areas: el administrador no tiene límite de áreas (areas None en todas); el permiso
+        de escritura sí le aplica.
         Lo que no se entienda se toma por lo más estricto: sin escritura y sin áreas. """
         scope = {}
         for location, permiso in (permisos or {}).items():
             permiso = permiso if isinstance(permiso, dict) else {}
             scope[location] = {
                 'write': bool(permiso.get('escritura')),
-                'areas': None if permiso.get('sin_limite') else list(permiso.get('areas') or []),
+                'areas': None if all_areas or permiso.get('sin_limite') else list(permiso.get('areas') or []),
             }
         return scope
 
@@ -481,11 +497,12 @@ class Tareas(Base):
 
     def _may_use_account_jwt(self):
         """ Si se puede leer con la credencial de la cuenta en nombre de quien llama: tiene la
-        key de Tareas o es administrador. """
+        key de Tareas o es administrador (un rol que Configuración de Tareas marca como tal). """
         uid = self._caller_id()
         if uid in self._users_with_key():
             return True
-        return bool(self.Employee.es_rol_administrativo(roles=self.Employee.get_roles_usuario(uid)))
+        roles = {self._norm(r) for r in self.Employee.get_roles_usuario(uid)}
+        return bool(roles & self._config_roles()[1])
 
     def _catalog_rows(self, cat_id, limit):
         """ Filas de un catálogo, leídas con el JWT de la cuenta y no con el de quien llama:
@@ -1184,13 +1201,13 @@ class Tareas(Base):
         self._patch(record, answers, remove=remove)
         return self._saved(record['_id'], answers.get(f['status']) or self._status(a))
 
-    def _not_supervisor(self, actor, rel=None):
+    def _not_supervisor(self, rel=None):
         """ Por qué quien llama no puede descartar. Si la cuenta no configuró roles supervisores
-        nadie (salvo un administrador) puede, y conviene decirlo. Un supervisor de solo lectura
-        que además es creador o responsable de la tarea sí la ve y la cambia, pero no la descarta. """
+        nadie puede, y conviene decirlo. Un supervisor de solo lectura que además es creador o
+        responsable de la tarea sí la ve y la cambia, pero no la descarta. """
         if rel and rel.get('viewer'):
             return 'Tu permiso en la ubicación de la tarea es de solo lectura: no puedes descartarla.'
-        if not actor['is_admin'] and not self._supervisor_roles():
+        if not self._supervisor_roles():
             return 'Solo un supervisor puede descartar una tarea. Configura los roles supervisores de Tareas.'
         return 'Solo un supervisor de la ubicación de la tarea puede descartarla.'
 
@@ -1202,7 +1219,7 @@ class Tareas(Base):
         a = record.get('answers') or {}
         status = self._status(a)
         if action in self.SUPERVISOR_ONLY and not rel['supervisor']:
-            self._fail(self._not_supervisor(actor, rel), 403)
+            self._fail(self._not_supervisor(rel), 403)
         self._check_version(record, updated_at)
         if not self._can(status, rel)[action]:
             labels = self._labels(self.STATUSES)
