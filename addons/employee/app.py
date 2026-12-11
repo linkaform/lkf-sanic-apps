@@ -12,10 +12,15 @@ Se permite la redistribución y el uso en formas de código fuente y binario, co
 
 '''
 
-import sys, simplejson, re
+import sys, simplejson, re, unicodedata
 
 from linkaform_api import settings
 from lkf_addons.base.app import Base
+
+# Campo "Rol" del catálogo Rol (base), tal como llega dentro del grupo Roles de
+# Configuración de áreas y empleados. Vive aquí y no en self.f para no pisar el
+# 'rol' que otros módulos definen en el suyo al mezclar Employee.f.
+ROL_FIELD_ID = '6a46f2730fc4d03a90da2209'
 
 
 class Employee(Base):
@@ -302,6 +307,54 @@ class Employee(Base):
                 if es_default and area not in permiso['areas_default']:
                     permiso['areas_default'].append(area)
         return permisos
+
+    def get_roles_usuario(self, user_id):
+        """
+        Roles configurados para user_id en el grupo repetitivo "Roles" de
+        configuracion_areas_y_empleados (fuente de verdad para validar roles
+        de turno y, en Tareas, para saber quien es supervisor).
+
+        No se referencia el obj_id del catalogo embebido dentro de roles_grupo:
+        cambia entre cuentas. Se proyecta el item completo y format_cr lo aplana,
+        quedandose solo con el campo Rol (ROL_FIELD_ID).
+
+        Vivia en Accesos; Accesos.get_roles_usuario sigue existiendo y llama a esta.
+
+        Returns:
+            list[str]: nombres de rol, A-Z sin importar mayusculas ni acentos.
+        """
+        if not user_id:
+            return []
+        query = [
+            {'$match': {
+                "deleted_at": {"$exists": False},
+                "form_id": self.CONF_AREA_EMPLEADOS,
+                f"answers.{self.EMPLOYEE_OBJ_ID}.{self.employee_fields['user_id_id']}": user_id,
+            }},
+            {'$unwind': f"$answers.{self.f['roles_grupo']}"},
+            {'$project': {
+                '_id': 0,
+                'roles': f"$answers.{self.f['roles_grupo']}",
+            }},
+        ]
+        data = self.format_cr(self.cr.aggregate(query), ids_label_dct={'rol': ROL_FIELD_ID})
+        orden = lambda r: unicodedata.normalize('NFKD', r).encode('ascii', 'ignore').decode().lower()
+        return sorted([x['rol'] for x in data if x.get('rol')], key=orden)
+
+    def es_rol_administrativo(self, user_id=None, roles=None):
+        """
+        True si el usuario tiene algun rol administrativo configurado.
+        Criterio: regex 'admin' (sin importar mayusculas) sobre el nombre del rol,
+        el mismo de do_checkin. Si quien llama ya leyo los roles, los pasa en
+        `roles` y no se consulta otra vez.
+        """
+        if roles is None:
+            if user_id is None:
+                user_id = self.user.get('user_id')
+            if not user_id:
+                return False
+            roles = self.get_roles_usuario(user_id)
+        return any(re.search('admin', rol, re.IGNORECASE) for rol in roles if rol)
 
     def get_employee_pic(self, user_id):
         match_query = {

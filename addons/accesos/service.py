@@ -725,28 +725,10 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
         de turno; no confundir con self.f['grupo_roles'], que es el grupo de
         roles de registro_de_asistencia/configuracion_de_recorridos).
 
-        No se referencia el obj_id del catalogo embebido dentro de roles_grupo:
-        cambia entre cuentas. Se proyecta el item completo y format_cr lo aplana,
-        quedandose solo con self.f['rol'].
+        La consulta vive en Employee.get_roles_usuario (la usa tambien Tareas);
+        aqui se conserva el nombre y la firma para quien ya la llama.
         """
-        if not user_id:
-            return []
-        query = [
-            {'$match': {
-                "deleted_at": {"$exists": False},
-                "form_id": self.Employee.CONF_AREA_EMPLEADOS,
-                f"answers.{self.Employee.EMPLOYEE_OBJ_ID}.{self.Employee.employee_fields['user_id_id']}": user_id,
-            }},
-            {'$unwind': f"$answers.{self.Employee.f['roles_grupo']}"},
-            {'$project': {
-                '_id': 0,
-                'roles': f"$answers.{self.Employee.f['roles_grupo']}",
-            }},
-        ]
-        data = self.format_cr(self.cr.aggregate(query))
-        # A-Z sin importar mayusculas ni acentos
-        orden = lambda r: unicodedata.normalize('NFKD', r).encode('ascii', 'ignore').decode().lower()
-        return sorted([x['rol'] for x in data if x.get('rol')], key=orden)
+        return self.Employee.get_roles_usuario(user_id)
 
     def require_active_employee(self, user_id, user_name=''):
         """
@@ -6988,15 +6970,9 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
         """
         True si el usuario tiene algun rol administrativo configurado.
         Mismo criterio que do_checkin: regex 'admin' sobre el nombre del rol.
+        El criterio vive en Employee.es_rol_administrativo (lo usa tambien Tareas).
         """
-        if user_id is None:
-            user_id = self.user.get('user_id')
-        if not user_id:
-            return False
-        return any(
-            re.search('admin', rol, re.IGNORECASE)
-            for rol in self.get_roles_usuario(user_id) if rol
-            )
+        return self.Employee.es_rol_administrativo(user_id)
 
     def _permiso_abierto(self):
         # permiso sin restriccion de areas para una ubicacion
