@@ -9,6 +9,7 @@ from lkf_addons.employee.routes import employee_bp
 from lkf_addons.location.routes import location_bp
 from lkf_addons.contratistas.routes import contratistas_bp
 from lkf_addons.base.routes import base_bp
+from lkf_addons.operaciones.routes import operaciones_bp
 
 ### Extend routes de modulos
 
@@ -17,7 +18,8 @@ blueprints = [
     'Employee',
     'Location',
     'Contratistas',
-    'Base'
+    'Base',
+    'Operaciones',
     ]
 
 
