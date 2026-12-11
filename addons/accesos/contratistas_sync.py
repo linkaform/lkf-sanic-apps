@@ -424,16 +424,69 @@ class SyncContratosMixin:
             out = self.ctr_contrato_out(self._ctr_get(self.CONTRATOS_FORM, contrato_id))
         return out
 
-    # Documentos (solo de empresa: empleados y equipos son otros registros en
-    # cada cuenta). El dueño (contratista) manda el documento a cada cliente con
-    # quien lo comparte; el cliente regresa solo su decisión.
+    # Personal del contrato (contratista -> cliente). En un contrato con
+    # conexión, quién lo cubre lo decide el contratista: manda sus renglones de
+    # empleados y una copia mínima de cada empleado (mismo ObjectID) para que el
+    # motor del cliente le pida sus documentos. Equipos no: sus documentos se
+    # ligan al equipo del contrato, que ya es del catálogo del cliente.
+
+    _SYNC_CAMPOS_EMPLEADO = ("worker_name", "curp", "rfc", "nss", "picture", "estatus_dentro_empresa")
+
+    def sync_personal_a_cliente(self, contrato_id):
+        """Manda los empleados del contrato a la cuenta del cliente. None si el
+        contrato no llegó de un cliente conectado."""
+        fc = self.ctr_f["contratos_de_servicio"]
+        contrato = self._ctr_get(self.CONTRATOS_FORM, contrato_id)
+        if not contrato:
+            return None
+        a = contrato.get("answers") or {}
+        con = self.sync_conexion(a.get(fc["relacion_id"]), "Contratista")
+        if not con:
+            return None
+        emp = self.Employee
+        ef = emp.employee_fields
+        renglones = a.get(fc["empleados"]) or []
+        personas = []
+        for eid in dict.fromkeys(str(r.get(fc["empleado_id"]) or "") for r in renglones):
+            e = self._ctr_get(emp.EMPLEADOS, eid) if eid else None
+            if e:
+                ea = e.get("answers") or {}
+                personas.append({"id": eid, "answers": {ef[k]: ea.get(ef[k]) for k in self._SYNC_CAMPOS_EMPLEADO
+                                                        if ea.get(ef[k]) not in (None, "", [])}})
+        res = self.sync_llamar(con, "personal", {"contrato_id": str(contrato_id), "empleados": renglones,
+                                                 "personas": personas})
+        # Los documentos que subió antes de ligarlos no pudieron llegar: se reenvían.
+        fd = self.ctr_f["documentos_de_cumplimiento"]
+        if personas and self.DOCUMENTOS_FORM:
+            for d in self._ctr_find(self.DOCUMENTOS_FORM, {f"answers.{fd['dueno_empleado_id']}":
+                                                           {"$in": [x["id"] for x in personas]}}):
+                self._sync_seguro(self.sync_documento, str(d["_id"]))
+        return res
+
+    def ligar_contrato_empleado(self, empleado_id, contrato_id, perfiles):
+        out = super().ligar_contrato_empleado(empleado_id, contrato_id, perfiles)
+        self._sync_en_fondo((self.sync_personal_a_cliente, (str(contrato_id),), {}))
+        return out
+
+    def editar_perfiles_contrato_empleado(self, empleado_id, contrato_id, perfiles):
+        out = super().editar_perfiles_contrato_empleado(empleado_id, contrato_id, perfiles)
+        self._sync_en_fondo((self.sync_personal_a_cliente, (str(contrato_id),), {}))
+        return out
+
+    def remover_contrato_empleado(self, empleado_id, contrato_id):
+        out = super().remover_contrato_empleado(empleado_id, contrato_id)
+        self._sync_en_fondo((self.sync_personal_a_cliente, (str(contrato_id),), {}))
+        return out
+
+    # Documentos. El dueño (contratista) manda el documento a cada cliente con
+    # quien lo comparte; el cliente regresa solo su decisión. Los de persona y
+    # equipo llegan solo si allá existe su dueño (empleado que el contratista
+    # mandó con sync_personal_a_cliente; equipo del catálogo del cliente).
 
     def _sync_conexiones_doc(self, a):
         """[(conexión, cliente_id)] de los clientes a donde va un documento mío."""
         f = self.ctr_f["documentos_de_cumplimiento"]
         fr = self.ctr_f["relaciones_entre_empresas"]
-        if label(AMBITOS_DOC, a.get(f["dueno_tipo"])) not in (None, "Empresa"):
-            return []
         duena = str(a.get(f["dueno_empresa_id"]) or "")
         propia = self.ctr_empresa_propia()
         if not propia or duena != str(propia["_id"]):
@@ -568,6 +621,7 @@ class SyncContratosMixin:
             "cumplimiento": ("Contratista", self._sync_in_cumplimiento),
             "decision_documento": ("Contratista", self._sync_in_decision_documento),
             "aceptar_contrato": ("Cliente", self._sync_in_aceptar_contrato),
+            "personal": ("Cliente", self._sync_in_personal),
             "documento": ("Cliente", self._sync_in_documento),
             "pedir_contratos": ("Cliente", self._sync_in_pedir_contratos),
         }
@@ -696,6 +750,81 @@ class SyncContratosMixin:
         out = yo._ctr_guardar_cambio(rec, {f["estatus_manual"]: None}, "aceptar_contrato", eventos_extra=extra)
         return {"contrato": contrato_id, "estatus": out.get("estatus")}
 
+    def _sync_in_personal(self, yo, relacion_id, p):
+        """Cliente: el contratista dice quién cubre el contrato. Se guardan sus
+        empleados (copia mínima, mismo ObjectID, de la empresa contratista) y los
+        renglones del contrato; el motor recalcula y regresa las filas."""
+        fc = self.ctr_f["contratos_de_servicio"]
+        fe = self.ctr_f["empleados"]
+        fr = self.ctr_f["relaciones_entre_empresas"]
+        contrato_id = str(p.get("contrato_id") or "")
+        rec = yo._ctr_get(yo.CONTRATOS_FORM, contrato_id)
+        if not rec:
+            self._ctr_error("El contrato ya no existe en la cuenta del cliente.", 404)
+        a = rec.get("answers") or {}
+        if str(a.get(fc["relacion_id"]) or "") != relacion_id:
+            self._ctr_error("El contrato no es de la relación de esta conexión.", 403)
+        ra = (yo._ctr_get(yo.RELACIONES_FORM, relacion_id) or {}).get("answers") or {}
+        empresa_id, empresa = str(ra.get(fr["contratista_id"]) or ""), ra.get(fr["contratista"]) or ""
+        if not empresa_id:
+            self._ctr_error("La relación de esta conexión no tiene contratista.", 409)
+
+        emp = yo.Employee
+        ef = emp.employee_fields
+        permitidos = {ef[k] for k in self._SYNC_CAMPOS_EMPLEADO}
+        personas = {}
+        for x in p.get("personas") or []:
+            eid = str(x.get("id") or "")
+            datos = {k: v for k, v in (x.get("answers") or {}).items() if k in permitidos}
+            if not eid or not datos.get(ef["worker_name"]):
+                self._ctr_error(f"Empleado sin id o sin nombre: {eid}", 400)
+            personas[eid] = datos
+        # Los renglones se rehacen aquí: del otro lado solo cuentan empleado,
+        # perfil (de los que pide este contrato), fecha de alta y ubicación (de
+        # las del contrato).
+        perfiles = {str(g.get(fc["perfil_id"]) or ""): g.get(fc["perfil"]) or "" for g in a.get(fc["perfiles"]) or []}
+        ubicaciones = {str(g.get(fc["ubicacion_id"]) or ""): g.get(fc["ubicacion"]) or ""
+                       for g in a.get(fc["ubicaciones"]) or []}
+        previos = {(str(r.get(fc["empleado_id"]) or ""), str(r.get(fc["empleado_perfil_id"]) or "")): r
+                   for r in a.get(fc["empleados"]) or []}
+        hoy = yo._ctr_hoy().isoformat()
+        renglones = []
+        for r in p.get("empleados") or []:
+            eid, pid = str(r.get(fc["empleado_id"]) or ""), str(r.get(fc["empleado_perfil_id"]) or "")
+            if eid not in personas:
+                self._ctr_error(f"El renglón del empleado {eid} no trae sus datos.", 400)
+            if pid not in perfiles:
+                self._ctr_error(f"El contrato no pide el perfil {pid}.", 400)
+            alta = str(r.get(fc["empleado_fecha_alta"]) or "")[:10]
+            if not alta or alta > hoy:
+                alta = str((previos.get((eid, pid)) or {}).get(fc["empleado_fecha_alta"]) or hoy)
+            uid = str(r.get(fc["empleado_ubicacion_id"]) or "")
+            renglones.append({fc["empleado_id"]: eid, fc["empleado"]: personas[eid][ef["worker_name"]],
+                              fc["empleado_perfil_id"]: pid, fc["empleado_perfil"]: perfiles[pid],
+                              fc["empleado_fecha_alta"]: alta,
+                              fc["empleado_ubicacion_id"]: uid if uid in ubicaciones else None,
+                              fc["empleado_ubicacion"]: ubicaciones.get(uid)})
+
+        remoto = yo.sync_yo_remoto()
+        # Solo se escriben los empleados que cubren este contrato.
+        for eid in dict.fromkeys(r[fc["empleado_id"]] for r in renglones):
+            datos = personas[eid]
+            previo = self._sync_puede_escribir(yo, emp.EMPLEADOS, eid)
+            existente = yo._ctr_get(emp.EMPLEADOS, eid) if previo else None
+            if previo and not existente:
+                self._ctr_error(f"El empleado {eid} ya fue borrado en esta cuenta.", 409)
+            ea = (existente or {}).get("answers") or {}
+            if existente and str(ea.get(fe["empresa_id"]) or "") != empresa_id:
+                self._ctr_error(f"El empleado {eid} es de otra empresa.", 403)
+            nuevo = {**ea, **datos, fe["empresa_id"]: empresa_id, fe["empresa"]: empresa}
+            if not existente or any(ea.get(k) != v for k, v in nuevo.items()):
+                remoto.upsert(emp.EMPLEADOS, eid, {k: v for k, v in nuevo.items() if v not in (None, "", [])},
+                              "sync_empleado")
+        if (a.get(fc["empleados"]) or []) != renglones:
+            yo._ctr_guardar_cambio(rec, {fc["empleados"]: renglones}, "sync_personal")
+        return {"contrato": contrato_id, "empleados": len({r[fc["empleado_id"]] for r in renglones}),
+                "renglones": len(renglones)}
+
     def _sync_in_documento(self, yo, relacion_id, p):
         from .contratistas_documentos import DECISIONES
 
@@ -731,8 +860,22 @@ class SyncContratosMixin:
         compartido = {str(c.get(f["compartido_con_id"]) or "") for c in x.get(f["compartido_con"]) or []}
         if cliente_id not in compartido:
             self._ctr_error("El documento no está compartido con este cliente.", 403)
-        if label(AMBITOS_DOC, x.get(f["dueno_tipo"])) not in (None, "Empresa"):
-            self._ctr_error("Solo se sincronizan documentos de empresa.", 400)
+        tipo = label(AMBITOS_DOC, x.get(f["dueno_tipo"]))
+        if tipo in ("Persona", "Equipo"):
+            # Su dueño tiene que estar en un contrato de esta relación: el
+            # empleado (llegó con sync_personal_a_cliente, mismo ObjectID) o el
+            # equipo (recurso del catálogo de este cliente).
+            fc = self.ctr_f["contratos_de_servicio"]
+            if tipo == "Persona":
+                grupo, campo, dueno_doc = fc["empleados"], fc["empleado_id"], f["dueno_empleado_id"]
+            else:
+                grupo, campo, dueno_doc = fc["equipos"], fc["equipo_id"], f["dueno_equipo_id"]
+            sujeto = str(x.get(dueno_doc) or "")
+            if not sujeto or not yo._ctr_find(yo.CONTRATOS_FORM, {f"answers.{fc['relacion_id']}": relacion_id,
+                                                                  f"answers.{grupo}.{campo}": sujeto}, one=True):
+                self._ctr_error(f"El {tipo.lower()} del documento no está en ningún contrato con este cliente.", 409)
+        elif tipo not in (None, "Empresa"):
+            self._ctr_error(f"Ámbito de documento no válido: {tipo}", 400)
         x[f["dueno_empresa_id"]], x[f["dueno_empresa"]] = dueno_id, dueno
         # Aquí no se ve con qué otros clientes lo compartió.
         x[f["compartido_con"]] = [c for c in x.get(f["compartido_con"]) or []

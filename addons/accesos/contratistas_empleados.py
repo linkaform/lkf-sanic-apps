@@ -1323,13 +1323,16 @@ class EmpleadosMixin:
         renglones = [x for x in d["empleados"] if x["empleado"]["id"] != eid] + [
             {**(antes.get(i) or {}), "empleado": {"id": eid, "nombre": nombre}, "perfil": del_contrato[i],
              "fecha_alta": (antes.get(i) or {}).get("fecha_alta") or hoy} for i in ids]
-        self._ctr_guardar_cambio(contrato, self._ctr_answers_in({"empleados": renglones}), accion)
+        # Los perfiles de un contrato que llegó del cliente son del catálogo del
+        # cliente: aquí no existen y no se suman al empleado. El resto se suma
+        # antes de guardar el contrato para no dejar el renglón a medias.
         agregados = []
-        if ids:
+        if ids and not self.sync_es_espejo(contrato.get("answers") or {}):
             tiene = self.emp_out(empleado)["perfiles"]
             agregados = [del_contrato[i] for i in ids if i not in {p["id"] for p in tiene}]
             if agregados:
                 self.update_empleado(eid, {"perfiles": tiene + agregados})
+        self._ctr_guardar_cambio(contrato, self._ctr_answers_in({"empleados": renglones}), accion)
         return {"contrato": {"id": d["id"], "folio": d["folio"]}, "perfiles_agregados": agregados,
                 "empleado": self.get_empleado(eid)}
 
