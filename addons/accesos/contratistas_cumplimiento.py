@@ -29,7 +29,8 @@ ESTADOS = ["Por transcurrir", "En plazo", "Por subir", "Por revisar", "Cumplido"
            "Vencido", "En ceros", "No aplica"]
 ESTADOS_MANUALES = ["No aplica", "Cumplido", "Rechazado", "Vencido"]
 CUMPLE = ("Cumplido", "En ceros")
-NO_APLICABLE = ("No aplica", "Por transcurrir", "En plazo")
+# "En plazo" (sin documento, aún no vence) sí cuenta: ya se pide y no está entregado.
+NO_APLICABLE = ("No aplica", "Por transcurrir")
 # No bloquean el contrato aunque el requerimiento sea limitante.
 NO_PENDIENTE = ("Cumplido", "En ceros", "No aplica", "Por transcurrir")
 DECISIONES = ["Pendiente", "Aprobado", "Rechazado"]
