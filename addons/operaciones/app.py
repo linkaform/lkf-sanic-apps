@@ -653,10 +653,12 @@ class Tareas(Base):
         status = (status or '').strip()
         if status not in self.TRANSITIONS:
             self._fail(f'El estatus "{status}" no es válido.')
-        if status not in self.TRANSITIONS[current]:
-            labels = self._labels(self.STATUSES)
-            self._fail(f'No se puede pasar de {labels[current]} a {labels[status]}.', 409)
         labels = self._labels(self.STATUSES)
+        if status == current:
+            # Pasa cuando otra persona ya la movió y este panel estaba viejo.
+            self._fail(f'La tarea ya está {labels[current]}.', 409)
+        if status not in self.TRANSITIONS[current]:
+            self._fail(f'No se puede pasar de {labels[current]} a {labels[status]}.', 409)
         comments = list(a.get(f['comments']) or [])
         comments.append(self._comment(f'Estatus: {labels[current]} → {labels[status]}', self.COMMENT_SYSTEM))
         answers = {f['status']: status, f['comments']: comments}
