@@ -376,8 +376,9 @@ class Tareas(Base):
     def _actor(self):
         """ Quien llama y qué supervisa. Se calcula una vez por petición.
         is_supervisor: tiene un rol de "Roles supervisores" o un rol administrativo.
-        locations: sus ubicaciones en Configuración de áreas y empleados; un
-        supervisor ve las tareas de esas ubicaciones y solo de esas. """
+        locations: sus ubicaciones en Configuración de áreas y empleados.
+        scope: de cada ubicación, si puede escribir y en qué áreas (ver _scope). Un
+        supervisor ve las tareas de ese alcance y solo de ese. """
         uid = self._caller_id()
         permisos = self.Employee.get_ubicaciones_permitidas(
             user_id=uid, username=(self.user or {}).get('username'))
@@ -386,29 +387,68 @@ class Tareas(Base):
         supervisor = admin
         if roles and not admin:
             supervisor = bool(self._supervisor_roles() & {self._norm(r) for r in roles})
-        return {'user_id': uid, 'roles': roles, 'is_admin': admin,
-                'is_supervisor': supervisor, 'locations': sorted(permisos)}
+        return {'user_id': uid, 'roles': roles, 'is_admin': admin, 'is_supervisor': supervisor,
+                'locations': sorted(permisos), 'scope': self._scope(permisos)}
+
+    @staticmethod
+    def _scope(permisos):
+        """ Alcance por ubicación, de lo que entrega get_ubicaciones_permitidas:
+        {ubicación: {'write': bool, 'areas': None | [áreas]}}.
+        write: falso si todos sus renglones de la ubicación son de solo lectura.
+        areas: None = toda la ubicación (sin límite de áreas); una lista = solo esas.
+        Lo que no se entienda se toma por lo más estricto: sin escritura y sin áreas. """
+        scope = {}
+        for location, permiso in (permisos or {}).items():
+            permiso = permiso if isinstance(permiso, dict) else {}
+            scope[location] = {
+                'write': bool(permiso.get('escritura')),
+                'areas': None if permiso.get('sin_limite') else list(permiso.get('areas') or []),
+            }
+        return scope
+
+    @staticmethod
+    def _supervision(actor, location, area):
+        """ Cómo supervisa quien llama un lugar: 'write' (la ve y actúa), 'read' (solo la ve) o
+        None (no la supervisa). Con áreas limitadas solo entran esas áreas, y una tarea sin área
+        solo entra en las ubicaciones sin límite de áreas. """
+        if not actor['is_supervisor'] or not location:
+            return None
+        scope = actor['scope'].get(location)
+        if scope is None or (scope['areas'] is not None and area not in scope['areas']):
+            return None
+        return 'write' if scope['write'] else 'read'
 
     def _relation(self, record, actor):
-        """ En qué calidad ve quien llama esta tarea. Vacío = no la ve. """
+        """ En qué calidad ve quien llama esta tarea. Sin ninguna = no la ve.
+        supervisor: la supervisa y puede actuar. viewer: la supervisa con permiso de solo lectura. """
         a = record.get('answers') or {}
-        location = self._place(a)['location']
+        place = self._place(a)
+        mode = self._supervision(actor, place['location'], place['area'])
         return {
             'creator': record.get('created_by_id') == actor['user_id'],
             'executor': self._responsible(a)['user_id'] == actor['user_id'],
-            'supervisor': bool(actor['is_supervisor'] and location and location in actor['locations']),
+            'supervisor': mode == 'write',
+            'viewer': mode == 'read',
         }
+
+    @staticmethod
+    def _acts(rel):
+        """ Quien llama puede cambiar la tarea: es su creador, su responsable o su supervisor con
+        escritura. El supervisor de solo lectura (viewer) únicamente la ve. """
+        return bool(rel['creator'] or rel['executor'] or rel['supervisor'])
 
     def _can(self, status, rel):
         """ Qué puede hacer quien llama con una tarea en ese estatus. Lo calcula el
         backend para que el front no repita las reglas de quién puede hacer qué:
         creador, responsable y supervisor de la ubicación hacen todo menos descartar,
-        que es solo del supervisor. Una tarea cerrada no admite nada. """
-        involved = any(rel.values())
-        can = {action: involved and status in statuses
+        que es solo del supervisor, y quien solo la ve no hace nada. Una tarea cerrada
+        no admite nada, salvo comentar. """
+        acts = self._acts(rel)
+        can = {action: acts and status in statuses
                and (rel['supervisor'] or action not in self.SUPERVISOR_ONLY)
                for action, statuses in self.ACTION_FROM.items()}
-        can['edit'] = involved and status in self.OPEN_STATUSES
+        can['edit'] = acts and status in self.OPEN_STATUSES
+        can['comment'] = acts
         return can
 
     # ---- usuarios con acceso a Tareas ----
@@ -439,14 +479,27 @@ class Tareas(Base):
 
     # ---- responsables (catálogo empleados) ----
 
+    def _may_use_account_jwt(self):
+        """ Si se puede leer con la credencial de la cuenta en nombre de quien llama: tiene la
+        key de Tareas o es administrador. """
+        uid = self._caller_id()
+        if uid in self._users_with_key():
+            return True
+        return bool(self.Employee.es_rol_administrativo(roles=self.Employee.get_roles_usuario(uid)))
+
     def _catalog_rows(self, cat_id, limit):
         """ Filas de un catálogo, leídas con el JWT de la cuenta y no con el de quien llama:
         quien usa Tareas puede no tener compartidos Empleados y Especialidades (se comparten
         con la key `operaciones` cuando se aplican los permisos de su menú) y sin ellos el
-        selector de responsables salía vacío. Solo se regresan los datos que Tareas ofrece:
-        los empleados con la key y los nombres de las especialidades. """
-        rows = self.lkf_api.search_catalog(
-            cat_id, {'selector': {}, 'limit': limit}, jwt_settings_key=self.JWT_CUENTA)
+        selector de responsables salía vacío. La credencial de la cuenta solo se presta a quien
+        tiene la key o es administrador; quien no, lee con la suya y la plataforma decide qué ve.
+        Solo se regresan los datos que Tareas ofrece: los empleados con la key y los nombres
+        de las especialidades. """
+        query = {'selector': {}, 'limit': limit}
+        if self._may_use_account_jwt():
+            rows = self.lkf_api.search_catalog(cat_id, query, jwt_settings_key=self.JWT_CUENTA)
+        else:
+            rows = self.lkf_api.search_catalog(cat_id, query)
         return rows if isinstance(rows, list) else []
 
     def _employees(self, only_key=False):
@@ -537,15 +590,27 @@ class Tareas(Base):
 
     # ---- lectura ----
 
+    def _supervised_clauses(self, actor):
+        """ Lo que le toca a un supervisor: las tareas de las ubicaciones sin límite de áreas y,
+        de cada ubicación con áreas limitadas, solo las de esas áreas (una sin área no entra). """
+        scope = actor['scope']
+        whole = sorted(location for location, s in scope.items() if s['areas'] is None)
+        clauses = [{self._loc_path(): {'$in': whole}}] if whole else []
+        for location in sorted(scope):
+            areas = scope[location]['areas']
+            if areas:
+                clauses.append({self._loc_path(): location, self._area_path(): {'$in': areas}})
+        return clauses
+
     def _visible_match(self, actor):
         """ Tareas que ve quien llama: las que creó, las que tiene a su cargo y, si es
-        supervisor, las de sus ubicaciones. """
+        supervisor, las de su alcance (ubicaciones y áreas, aunque sea de solo lectura). """
         clauses = [
             {'created_by_id': actor['user_id']},
             {self._executor_path(): actor['user_id']},
         ]
-        if actor['is_supervisor'] and actor['locations']:
-            clauses.append({self._loc_path(): {'$in': actor['locations']}})
+        if actor['is_supervisor']:
+            clauses += self._supervised_clauses(actor)
         return {
             'form_id': self.tareas_form,
             'deleted_at': {'$exists': False},
@@ -885,9 +950,11 @@ class Tareas(Base):
                                  locations=locations)))
         return counts
 
-    def _get_record(self, record_id):
+    def _get_record(self, record_id, write=False):
         """ Registro de la tarea con quién llama y en qué calidad la ve (creador, responsable
-        o supervisor de su ubicación). Un tercero recibe 403. """
+        o supervisor de su ubicación). Un tercero recibe 403. Con write=True, que es como lo
+        pide todo lo que va a cambiar la tarea, quien solo la ve (supervisor de solo lectura)
+        también: _patch escribe con el JWT de la cuenta, así que este es el único freno. """
         oid = self._oid(record_id)
         record = self.cr.find_one({'_id': oid, 'form_id': self.tareas_form,
                                    'deleted_at': {'$exists': False}})
@@ -897,6 +964,9 @@ class Tareas(Base):
         rel = self._relation(record, actor)
         if not any(rel.values()):
             self._fail('No tienes acceso a esta tarea.', 403)
+        if write and not self._acts(rel):
+            self._fail('Tu permiso en la ubicación de esta tarea es de solo lectura: puedes verla, '
+                       'no cambiarla.', 403)
         return record, actor, rel
 
     def get_tarea(self, id=''):
@@ -916,7 +986,7 @@ class Tareas(Base):
             'wait_reasons': opts(self.WAIT_REASONS),
             'discard_reasons': opts(self.DISCARD_REASONS),
             # Solo quien tiene la key de Tareas: es quien puede ver lo que se le asigne.
-            'users': [{'user_id': u['user_id'], 'name': u['name'], 'email': u['email']}
+            'users': [{'user_id': u['user_id'], 'name': u['name']}
                       for u in self._employees(only_key=True)],
             # Las ubicaciones del usuario y, por cada una, las áreas que ofrece Tareas
             # (las marcadas con "Utilizar Area en: Tareas", o todas si no hay ninguna marcada).
@@ -1114,9 +1184,12 @@ class Tareas(Base):
         self._patch(record, answers, remove=remove)
         return self._saved(record['_id'], answers.get(f['status']) or self._status(a))
 
-    def _not_supervisor(self, actor):
+    def _not_supervisor(self, actor, rel=None):
         """ Por qué quien llama no puede descartar. Si la cuenta no configuró roles supervisores
-        nadie (salvo un administrador) puede, y conviene decirlo. """
+        nadie (salvo un administrador) puede, y conviene decirlo. Un supervisor de solo lectura
+        que además es creador o responsable de la tarea sí la ve y la cambia, pero no la descarta. """
+        if rel and rel.get('viewer'):
+            return 'Tu permiso en la ubicación de la tarea es de solo lectura: no puedes descartarla.'
         if not actor['is_admin'] and not self._supervisor_roles():
             return 'Solo un supervisor puede descartar una tarea. Configura los roles supervisores de Tareas.'
         return 'Solo un supervisor de la ubicación de la tarea puede descartarla.'
@@ -1125,11 +1198,11 @@ class Tareas(Base):
         """ Lo común a toda acción de estatus, en este orden: la tarea es visible para quien llama
         (404 o 403), quien llama puede hacer la acción (403), la tarea no cambió desde que la leyó
         (400 o 409) y su estatus la admite (409). Devuelve (registro, respuestas, estatus). """
-        record, actor, rel = self._get_record(record_id)
+        record, actor, rel = self._get_record(record_id, write=True)
         a = record.get('answers') or {}
         status = self._status(a)
         if action in self.SUPERVISOR_ONLY and not rel['supervisor']:
-            self._fail(self._not_supervisor(actor), 403)
+            self._fail(self._not_supervisor(actor, rel), 403)
         self._check_version(record, updated_at)
         if not self._can(status, rel)[action]:
             labels = self._labels(self.STATUSES)
@@ -1208,7 +1281,7 @@ class Tareas(Base):
         es reassign_tarea, que además ajusta el estatus. """
         f = self.fields
         place = self.place_fields
-        record, actor, rel = self._get_record(id)
+        record, actor, rel = self._get_record(id, write=True)
         a = record.get('answers') or {}
         status = self._status(a)
         if not self._can(status, rel)['edit']:
@@ -1370,7 +1443,7 @@ class Tareas(Base):
         docs = self._valid_evidences(files)
         if not (text or pics or docs):
             self._fail('El comentario necesita texto o un archivo.')
-        record, actor, rel = self._get_record(id)
+        record, actor, rel = self._get_record(id, write=True)
         self._check_version(record, updated_at)
         a = record.get('answers') or {}
         comments = list(a.get(f['comments']) or [])
