@@ -19585,10 +19585,13 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
         La norma es una etiqueta de la fila: la forma la decide la columna Forma,
         no la norma. Por eso se regresa la norma de cada forma resuelta
         (`norma_por_tipo`) y un resumen de las que de verdad aplican
-        (`norma_resumen`: basc, ctpat o mixta), para que el badge no diga BASC
-        cuando solo una fila lo es. Una forma default cuenta como CTPAT.
+        (`norma_resumen`: ctpat, basc, oea o mixta), para que el badge no diga BASC
+        cuando solo una fila lo es. Una forma default cuenta como CTPAT. La norma
+        de la fila pasa tal cual: una norma nueva (como OEA) solo pide agregarla
+        a las opciones de la forma de configuración y al badge del front.
         `norma` se conserva con su criterio de siempre (alguna fila BASC) porque
-        la app móvil lo lee.
+        la app móvil lo lee y solo conoce basc y ctpat: una ubicación OEA la ve
+        la app como CTPAT.
 
         La ubicación se compara sin espacios de más, mayúsculas ni acentos. Si
         hay dos filas para la misma ubicación, tipo y subtipo, gana la última
