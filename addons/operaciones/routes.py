@@ -36,7 +36,7 @@ async def post_list_tareas(request: Request):
         responsible=p.get('responsible'), search=p.get('search', ''),
         overdue=p.get('overdue'), facets=p.get('facets') or [],
         dateFrom=p.get('dateFrom', ''), dateTo=p.get('dateTo', ''), filterDate=p.get('filterDate', ''),
-        locations=p.get('locations') or [],
+        locations=p.get('locations') or [], requests_only=p.get('requests_only'),
     )
     return json({"data": response}, status=200)
 
@@ -53,7 +53,7 @@ async def post_count_tareas(request: Request):
     response = tareas_service.count_tareas(
         facets=p.get('facets') or [], candidates=p.get('candidates') or [],
         dateFrom=p.get('dateFrom', ''), dateTo=p.get('dateTo', ''), filterDate=p.get('filterDate', ''),
-        locations=p.get('locations') or [],
+        locations=p.get('locations') or [], requests_only=p.get('requests_only'),
     )
     return json({"data": response}, status=200)
 
@@ -79,7 +79,7 @@ async def post_create_tarea(request: Request):
         priority=p.get('priority', ''), evidences=p.get('evidences'),
         photos=p.get('photos'), type_=p.get('type', 'tarea'),
         root_cause=p.get('root_cause', ''), location=p.get('location', ''),
-        area=p.get('area', ''), specialty=p.get('specialty', ''),
+        area=p.get('area', ''), specialty=p.get('specialty', ''), extra=p.get('extra'),
     )
     return json({"data": response}, status=200)
 
@@ -94,7 +94,7 @@ async def post_update_tarea(request: Request):
         priority=p.get('priority'), evidences=p.get('evidences'),
         photos=p.get('photos'), type_=p.get('type'), root_cause=p.get('root_cause'),
         location=p.get('location'), area=p.get('area'), specialty=p.get('specialty'),
-        updated_at=p.get('updated_at'),
+        extra=p.get('extra'), updated_at=p.get('updated_at'),
     )
     return json({"data": response}, status=200)
 
@@ -134,7 +134,8 @@ async def post_complete_tarea(request: Request):
     p = _payload(request)
     response = await asyncio.to_thread(
         tareas_service.complete_tarea, id=p.get('id', ''), comment=p.get('comment', ''),
-        closing_photos=p.get('closing_photos'), updated_at=p.get('updated_at'))
+        closing_photos=p.get('closing_photos'), closing_files=p.get('closing_files'),
+        updated_at=p.get('updated_at'))
     return json({"data": response}, status=200)
 
 

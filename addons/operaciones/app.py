@@ -72,6 +72,17 @@ class Tareas(Base):
         'closing_photos':        '6b1b95c5a34ac746015a2b1b',
         'comment_event':         '6b1b95c5a34ac746015a2b1c',
         'comment_detail':        '6b1b95c5a34ac746015a2b1d',
+        # Spec 013: campos propios de los tipos de solicitud (la llave es la de EXTRA_FIELDS) y los
+        # archivos con los que se cierra una solicitud.
+        'occurrence_state':      '6b1b95c5a34ac746015a2b1e',
+        'claim':                 '6b1b95c5a34ac746015a2b1f',
+        'affected':              '6b1b95c5a34ac746015a2b20',
+        'origin_state':          '6b1b95c5a34ac746015a2b21',
+        'destination_state':     '6b1b95c5a34ac746015a2b22',
+        'trip_start':            '6b1b95c5a34ac746015a2b23',
+        'trip_end':              '6b1b95c5a34ac746015a2b24',
+        'trip_reason':           '6b1b95c5a34ac746015a2b25',
+        'closing_files':         '6b1b95c5a34ac746015a2b26',
     }
     # Dentro del bloque Responsable (catálogo empleados).
     employee_fields = {
@@ -98,6 +109,12 @@ class Tareas(Base):
     ROL_FIELD = '6a46f2730fc4d03a90da2209'
     ADMIN_FIELD = '6b1b8c369fde6f79787f40c9'
     ADMIN_YES = 'si'
+    # Form Configuración de Tareas, grupo "Tipos habilitados" (spec 013): un renglón por tipo de
+    # solicitud que la cuenta ofrece, con su responsable por defecto (bloque del catálogo empleados,
+    # cuyos subcampos son employee_fields) y su prioridad por defecto.
+    CONFIG_TYPES_GROUP = '6b1b8c369fde6f79787f40ca'
+    CONFIG_TYPE_FIELD = '6b1b8c369fde6f79787f40cb'
+    CONFIG_PRIORITY_FIELD = '6b1b8c369fde6f79787f40cc'
     # Form Configuración de Menús (base): usuario, elementos asignados y su key.
     menu_fields = {
         'user_id': '638a9a99616398d2e392a9f5',
@@ -107,6 +124,9 @@ class Tareas(Base):
     # Key del menú Operaciones > Tareas: quien no la tiene no entra a Tareas, así
     # que no puede ser responsable (se le asignaría algo que no puede ver).
     MENU_KEY = 'operaciones'
+    # Key del menú Solicitudes (spec 013): quien tiene solo esta llave ve y crea solicitudes, no las
+    # tareas de los tipos base.
+    REQUEST_KEY = 'solicitudes'
     # Valor de "Utilizar Area en:" (form Áreas de las Ubicaciones) que marca las
     # áreas que ofrece Tareas.
     AREA_USE = 'tareas'
@@ -118,11 +138,68 @@ class Tareas(Base):
         ('completada', 'Completada'),
         ('descartada', 'Descartada'),
     ]
-    TYPES = [
-        ('tarea', 'Tarea'),
-        ('correctiva', 'Correctiva'),
-        ('preventiva', 'Preventiva'),
-    ]
+    # ---- Tipos de tarea y campos propios (spec operaciones-013) ----
+    # Los 32 estados de México. Es la única lista: el XML de los tres campos de estado sale de ella
+    # y una prueba compara las dos. Lo que se guarda es el nombre del estado.
+    ESTADOS = (
+        'Aguascalientes', 'Baja California', 'Baja California Sur', 'Campeche', 'Chiapas',
+        'Chihuahua', 'Ciudad de México', 'Coahuila', 'Colima', 'Durango', 'Estado de México',
+        'Guanajuato', 'Guerrero', 'Hidalgo', 'Jalisco', 'Michoacán', 'Morelos', 'Nayarit',
+        'Nuevo León', 'Oaxaca', 'Puebla', 'Querétaro', 'Quintana Roo', 'San Luis Potosí',
+        'Sinaloa', 'Sonora', 'Tabasco', 'Tamaulipas', 'Tlaxcala', 'Veracruz', 'Yucatán',
+        'Zacatecas',
+    )
+    STATE_OPTIONS = [(name, name) for name in ESTADOS]
+    TRIP_REASONS = [('trabajo', 'Trabajo'), ('personal', 'Personal'), ('otro', 'Otro')]
+    ANALYSIS_TYPES = ('analisis_zona', 'analisis_carretero')
+    # Juegos de campos propios: qué campos lleva cada uno y en qué orden.
+    FIELDSETS = {
+        'investigation': ('occurrence_state', 'claim', 'affected'),
+        'trip': ('origin_state', 'destination_state', 'trip_start', 'trip_end', 'trip_reason'),
+    }
+    # Campos propios. La llave es la de la API y también el nombre del campo en `fields`. En la
+    # forma todos son opcionales: `required` dice qué tipos los exigen. `noun` es como se nombra en
+    # un mensaje ("El estado de origen es obligatorio."). `source` dice de dónde saca el front las
+    # opciones de un select (`states` es options.states de get_tarea_options). `facet`, si lo trae, es
+    # el filtro del buscador que lo busca: los campos con el mismo facet se buscan juntos (cualquiera).
+    EXTRA_FIELDS = {
+        'occurrence_state': {'label': 'Estado de ocurrencia', 'noun': 'El estado de ocurrencia',
+                             'type': 'select', 'options': STATE_OPTIONS, 'source': 'states', 'facet': 'state',
+                             'required': ('investigacion',)},
+        'claim': {'label': 'Siniestro', 'noun': 'El siniestro', 'type': 'text', 'required': ('investigacion',)},
+        'affected': {'label': 'Afectado', 'noun': 'El afectado', 'type': 'text', 'required': ()},
+        'origin_state': {'label': 'Estado origen', 'noun': 'El estado de origen', 'type': 'select',
+                         'options': STATE_OPTIONS, 'source': 'states', 'facet': 'state',
+                         'required': ANALYSIS_TYPES},
+        'destination_state': {'label': 'Estado destino', 'noun': 'El estado de destino', 'type': 'select',
+                              'options': STATE_OPTIONS, 'source': 'states', 'facet': 'state',
+                              'required': ANALYSIS_TYPES},
+        'trip_start': {'label': 'Fecha inicio de viaje', 'noun': 'La fecha de inicio del viaje', 'type': 'date',
+                       'required': ANALYSIS_TYPES},
+        'trip_end': {'label': 'Fecha término de viaje', 'noun': 'La fecha de término del viaje', 'type': 'date',
+                     'required': ANALYSIS_TYPES},
+        'trip_reason': {'label': 'Motivo de viaje', 'noun': 'El motivo del viaje', 'type': 'radio',
+                        'options': TRIP_REASONS, 'required': ANALYSIS_TYPES},
+    }
+    # Tipos de tarea. request: es una solicitud (permisos del solicitante y cierre con informe).
+    # fieldset: su juego de campos propios (FIELDSETS) o None. title: plantilla del título derivado,
+    # con las llaves de sus campos y `office` (la ubicación); None si lo escribe quien captura.
+    TYPE_REGISTRY = {
+        'tarea': {'label': 'Tarea', 'request': False, 'fieldset': None, 'title': None},
+        'correctiva': {'label': 'Correctiva', 'request': False, 'fieldset': None, 'title': None},
+        'preventiva': {'label': 'Preventiva', 'request': False, 'fieldset': None, 'title': None},
+        'investigacion': {'label': 'Investigación', 'request': True, 'fieldset': 'investigation',
+                          'title': 'Investigación · {claim} · {office}'},
+        'otro': {'label': 'Otro', 'request': True, 'fieldset': 'investigation',
+                 'title': 'Solicitud de apoyo · {office}'},
+        'analisis_zona': {'label': 'Análisis de zona', 'request': True, 'fieldset': 'trip',
+                          'title': 'Análisis de zona · {origin_state} → {destination_state}'},
+        'analisis_carretero': {'label': 'Análisis carretero', 'request': True, 'fieldset': 'trip',
+                               'title': 'Análisis carretero · {origin_state} → {destination_state}'},
+    }
+    # Los tipos que ofrece toda cuenta: los que no son de solicitud. Los de solicitud los habilita
+    # cada cuenta en Configuración de Tareas.
+    TYPES = [(key, t['label']) for key, t in TYPE_REGISTRY.items() if not t['request']]
     PRIORITIES = [
         ('baja', 'Baja'),
         ('media', 'Media'),
@@ -173,10 +250,14 @@ class Tareas(Base):
     ACTION_TO = {'start': 'en_progreso', 'pause': 'en_espera', 'resume': 'en_progreso',
                  'complete': 'completada', 'discard': 'descartada'}
     # Campos que edita update_tarea, con su nombre en pantalla para el texto del evento `editada`.
+    # Los campos propios traen el suyo en EXTRA_FIELDS.
     EDIT_LABELS = {'title': 'Título', 'description': 'Descripción', 'root_cause': 'Causa raíz',
                    'type': 'Tipo', 'priority': 'Prioridad', 'due_date': 'Fecha compromiso',
                    'location': 'Ubicación', 'area': 'Área', 'specialty': 'Especialidad',
-                   'photos': 'Fotos', 'evidences': 'Evidencias'}
+                   'photos': 'Fotos', 'evidences': 'Evidencias',
+                   **{key: field['label'] for key, field in EXTRA_FIELDS.items()}}
+    # Lo que define quien atiende una solicitud: el solicitante no lo cambia (spec 013).
+    REQUESTER_LOCKED = ('priority', 'due_date', 'root_cause', 'specialty')
     COMMENT_USER = 'usuario'
     COMMENT_SYSTEM = 'sistema'
     PAGE_SIZE = 20
@@ -359,16 +440,21 @@ class Tareas(Base):
 
     # ---- quién es quien llama: roles, supervisor y ubicaciones ----
 
+    def _config_answers(self):
+        """ Respuestas del registro más reciente de Configuración de Tareas; vacías si la cuenta no
+        tiene la forma o no la ha llenado. """
+        form = self.config_form
+        if not form:
+            return {}
+        record = self.cr.find_one({'form_id': form, 'deleted_at': {'$exists': False}},
+                                  {'answers': 1}, sort=[('_id', -1)])
+        return (record or {}).get('answers') or {}
+
     def _config_roles(self):
         """ Roles de Configuración de Tareas (el registro más reciente de la cuenta), sin acentos
         ni mayúsculas, como (supervisores, administradores). Todo renglón es un rol supervisor; los
         que traen Administrador = Sí son además administradores. Sin registro: ninguno. """
-        form = self.config_form
-        if not form:
-            return set(), set()
-        record = self.cr.find_one({'form_id': form, 'deleted_at': {'$exists': False}},
-                                  {'answers': 1}, sort=[('_id', -1)])
-        group = ((record or {}).get('answers') or {}).get(self.CONFIG_ROLES_GROUP) or []
+        group = self._config_answers().get(self.CONFIG_ROLES_GROUP) or []
         supervisors, admins = set(), set()
         for item in group:
             item = item if isinstance(item, dict) else {}
@@ -384,6 +470,55 @@ class Tareas(Base):
     def _supervisor_roles(self):
         """ Roles que Configuración de Tareas marca como supervisor (los administradores incluidos). """
         return self._config_roles()[0]
+
+    # ---- tipos de tarea que ofrece la cuenta (spec 013) ----
+
+    def _is_request(self, type_):
+        """ Si el tipo es de solicitud: lleva campos propios, título derivado, defaults de la
+        configuración, permisos del solicitante y cierre con informe. """
+        return isinstance(type_, str) and bool((self.TYPE_REGISTRY.get(type_) or {}).get('request'))
+
+    def _types_enabled(self):
+        """ Tipos de solicitud que la cuenta habilitó en Configuración de Tareas (grupo "Tipos
+        habilitados" del registro más reciente): {tipo: {'responsible': {user_id, name},
+        'priority'}}. Sin registro o sin renglones, ninguno: la cuenta solo ofrece los tipos base.
+        Un renglón de un tipo que no es de solicitud, o repetido (manda el primero), no cuenta; una
+        prioridad vacía o desconocida queda en Media. """
+        enabled = {}
+        for item in self._config_answers().get(self.CONFIG_TYPES_GROUP) or []:
+            item = item if isinstance(item, dict) else {}
+            type_ = self._one(item.get(self.CONFIG_TYPE_FIELD))
+            if not self._is_request(type_) or type_ in enabled:
+                continue
+            priority = self._one(item.get(self.CONFIG_PRIORITY_FIELD))
+            enabled[type_] = {'responsible': self._responsible(item),
+                              'priority': priority if priority in dict(self.PRIORITIES) else 'media'}
+        return enabled
+
+    def _offered_types(self, enabled=None):
+        """ Tipos con los que se puede dar de alta una tarea: los base, que toda cuenta ofrece, y los
+        de solicitud que la cuenta habilitó, en el orden del registro. [(valor, etiqueta)] """
+        enabled = self._types_enabled() if enabled is None else enabled
+        return [(key, t['label']) for key, t in self.TYPE_REGISTRY.items() if not t['request'] or key in enabled]
+
+    def _types_for(self, enabled, requests_only):
+        """ Los tipos que se le ofrecen a quien llama: los de _offered_types y, si solo tiene la key
+        de Solicitudes, únicamente los de solicitud. """
+        return [(key, label) for key, label in self._offered_types(enabled)
+                if not requests_only or self._is_request(key)]
+
+    def _valid_type(self, type_, enabled=None, requests_only=False):
+        """ Tipo de una tarea nueva: uno de los que se le ofrecen a quien llama (Tarea si no llega).
+        Uno de solicitud que la cuenta no habilitó se rechaza diciendo qué configurar (400); uno
+        que la key de quien llama no ofrece, con 403. """
+        type_ = type_ or 'tarea'
+        enabled = self._types_enabled() if enabled is None else enabled
+        if self._is_request(type_) and type_ not in enabled:
+            self._fail(f'El tipo "{self.TYPE_REGISTRY[type_]["label"]}" no está habilitado en esta cuenta. '
+                       'Pide a un administrador que lo habilite en Configuración de Tareas > Tipos habilitados.')
+        if requests_only and not self._is_request(type_) and type_ in self.TYPE_REGISTRY:
+            self._fail('Con tu acceso a Solicitudes solo puedes crear solicitudes, no tareas de ese tipo.', 403)
+        return self._valid_choice(type_, self._types_for(enabled, requests_only), 'El tipo')
 
     def _actor(self):
         """ Quien llama y qué supervisa. Se calcula una vez por petición.
@@ -453,19 +588,34 @@ class Tareas(Base):
         escritura. El supervisor de solo lectura (viewer) únicamente la ve. """
         return bool(rel['creator'] or rel['executor'] or rel['supervisor'])
 
-    def _can(self, status, rel):
+    @staticmethod
+    def _requester_only(rel):
+        """ Quien llama solo es el creador de la tarea: ni la tiene a su cargo ni la supervisa. En una
+        solicitud es el solicitante (la oficina). """
+        return bool(rel['creator'] and not rel['executor'] and not rel['supervisor'])
+
+    def _can(self, status, rel, type_=None):
         """ Qué puede hacer quien llama con una tarea en ese estatus. Lo calcula el
         backend para que el front no repita las reglas de quién puede hacer qué:
         creador, responsable y supervisor de la ubicación hacen todo menos descartar,
         que es solo del supervisor, y quien solo la ve no hace nada. Una tarea cerrada
-        no admite nada, salvo comentar. """
+        no admite nada, salvo comentar.
+        En una solicitud (spec 013), quien solo es el creador es el solicitante: comenta siempre y
+        edita sus datos mientras está Asignada, pero no la inicia, pausa, reanuda, completa,
+        reasigna ni descarta; eso es del responsable y del supervisor. """
         acts = self._acts(rel)
-        can = {action: acts and status in statuses
+        requester = self._is_request(type_) and self._requester_only(rel)
+        can = {action: acts and not requester and status in statuses
                and (rel['supervisor'] or action not in self.SUPERVISOR_ONLY)
                for action, statuses in self.ACTION_FROM.items()}
-        can['edit'] = acts and status in self.OPEN_STATUSES
+        can['edit'] = acts and status in (('asignada',) if requester else self.OPEN_STATUSES)
         can['comment'] = acts
         return can
+
+    def _requester_denied(self, action):
+        """ Por qué el solicitante no puede hacer esa acción sobre su solicitud. """
+        return (f'No puedes {self.ACTION_LABELS[action]} esta solicitud: la atiende su responsable. Tú puedes '
+                'editar sus datos mientras esté Asignada y comentar en cualquier momento.')
 
     # ---- usuarios con acceso a Tareas ----
 
@@ -493,13 +643,28 @@ class Tareas(Base):
                 users.add(uid)
         return users
 
+    def _caller_keys(self):
+        """ Keys de menú de este módulo que tiene quien llama: `operaciones` (Tareas) y `solicitudes`
+        (Solicitudes), con el mismo criterio de _users_with_key. """
+        uid = self._caller_id()
+        return {key for key in (self.MENU_KEY, self.REQUEST_KEY) if uid in self._users_with_key(key)}
+
+    def _requests_only(self):
+        """ Quien llama tiene la key de Solicitudes y no la de Tareas: solo ve y crea solicitudes
+        (spec 013). Quien no tiene ninguna de las dos queda como siempre: el front es quien le
+        esconde las pantallas. """
+        keys = self._caller_keys()
+        return self.REQUEST_KEY in keys and self.MENU_KEY not in keys
+
     # ---- responsables (catálogo empleados) ----
 
     def _may_use_account_jwt(self):
         """ Si se puede leer con la credencial de la cuenta en nombre de quien llama: tiene la
-        key de Tareas o es administrador (un rol que Configuración de Tareas marca como tal). """
+        key de Tareas o la de Solicitudes (el responsable por defecto de una solicitud se resuelve
+        con el catálogo de empleados) o es administrador (un rol que Configuración de Tareas marca
+        como tal). """
         uid = self._caller_id()
-        if uid in self._users_with_key():
+        if uid in self._users_with_key() or uid in self._users_with_key(self.REQUEST_KEY):
             return True
         roles = {self._norm(r) for r in self.Employee.get_roles_usuario(uid)}
         return bool(roles & self._config_roles()[1])
@@ -619,20 +784,29 @@ class Tareas(Base):
                 clauses.append({self._loc_path(): location, self._area_path(): {'$in': areas}})
         return clauses
 
-    def _visible_match(self, actor):
+    def _request_types(self):
+        """ Los tipos de solicitud, en el orden del registro. """
+        return [key for key, meta in self.TYPE_REGISTRY.items() if meta['request']]
+
+    def _visible_match(self, actor, requests_only=False):
         """ Tareas que ve quien llama: las que creó, las que tiene a su cargo y, si es
-        supervisor, las de su alcance (ubicaciones y áreas, aunque sea de solo lectura). """
+        supervisor, las de su alcance (ubicaciones y áreas, aunque sea de solo lectura). Con
+        requests_only (la pantalla Solicitudes, o quien solo tiene esa key) solo las de los tipos de
+        solicitud. """
         clauses = [
             {'created_by_id': actor['user_id']},
             {self._executor_path(): actor['user_id']},
         ]
         if actor['is_supervisor']:
             clauses += self._supervised_clauses(actor)
-        return {
+        match = {
             'form_id': self.tareas_form,
             'deleted_at': {'$exists': False},
             '$or': clauses,
         }
+        if requests_only:
+            match[f"answers.{self.fields['type']}"] = {'$in': self._request_types()}
+        return match
 
     def _is_overdue(self, status, due_date, now=None):
         """ Vencida: abierta y con fecha compromiso pasada. Si la fecha trae hora (como las
@@ -664,17 +838,25 @@ class Tareas(Base):
         block = block if isinstance(block, dict) else {}
         return self._one(block.get(self.specialty_fields['name'])) or None
 
+    def _extra(self, answers, type_):
+        """ Datos propios del tipo de la tarea (spec 013): {llave de la API: valor}, con '' en los
+        que no tiene; {} si el tipo no lleva campos propios. """
+        fieldset = (self.TYPE_REGISTRY.get(type_) or {}).get('fieldset')
+        return {key: self._one((answers or {}).get(self.fields[key])) or ''
+                for key in self.FIELDSETS.get(fieldset, ())}
+
     def _row(self, record, now=None):
         f = self.fields
         a = record.get('answers') or {}
         status = self._status(a)
         due = a.get(f['due_date']) or None
         place = self._place(a)
+        type_ = a.get(f['type']) or 'tarea'
         return {
             'id': str(record['_id']),
             'folio': record.get('folio') or '',
             'title': a.get(f['title']) or '',
-            'type': a.get(f['type']) or 'tarea',
+            'type': type_,
             'status': status,
             'priority': a.get(f['priority']) or '',
             'responsible': self._responsible(a),
@@ -683,6 +865,8 @@ class Tareas(Base):
             'location': place['location'],
             'area': place['area'],
             'specialty': self._specialty(a),
+            # Datos propios del tipo (los de una solicitud); {} en los tipos base.
+            'extra': self._extra(a, type_),
             'due_date': due,
             'overdue': self._is_overdue(status, due, now),
             # Cuándo se vuelve a revisar una tarea En espera.
@@ -735,13 +919,15 @@ class Tareas(Base):
             # Fotos (campo images) y evidencias (campo files: video, audio, documentos).
             'photos': self._files(a.get(f['photos'])),
             'closing_photos': self._files(a.get(f['closing_photos'])),
+            # Informe con el que se cierra una solicitud (spec 013).
+            'closing_files': self._files(a.get(f['closing_files'])),
             'evidences': self._files(a.get(f['evidences'])),
             'comments': comments,
             # Historial: los renglones del sistema, con Evento los nuevos y por texto los de la 001.
             'events': [c for c in comments if c['system']],
             'origin_type': a.get(f['origin_type']) or 'manual',
             'origin_id': a.get(f['origin_id']) or None,
-            'can': self._can(row['status'], rel),
+            'can': self._can(row['status'], rel, row['type']),
             # Versión que quien escribe debe devolver tal cual en la siguiente escritura
             # (control optimista, ver _check_version).
             'updated_at': self._iso(record.get('updated_at')),
@@ -757,8 +943,10 @@ class Tareas(Base):
     # facets = [{key, values, exact}]. Varios valores de un facet = OR, facets
     # distintos = AND. exact=True compara contra el valor de la opción;
     # exact=False es "contiene" (sin distinguir mayúsculas).
-    FACET_KEYS = ('status', 'priority', 'responsible', 'creator', 'overdue', 'folio', 'title', 'search',
-                  'type', 'location', 'area', 'specialty')
+    BASE_FACET_KEYS = ('status', 'priority', 'responsible', 'creator', 'overdue', 'folio', 'title', 'search',
+                       'type', 'location', 'area', 'specialty')
+    # Los de siempre más los que declaran los campos propios con `facet` (EXTRA_FIELDS).
+    FACET_KEYS = BASE_FACET_KEYS + tuple(sorted({f['facet'] for f in EXTRA_FIELDS.values() if f.get('facet')}))
 
     @staticmethod
     def _rx(values):
@@ -805,6 +993,11 @@ class Tareas(Base):
             return {'folio': {'$in': values} if exact else self._rx(values)}
         if key == 'title':
             return {f"answers.{f['title']}": {'$in': values} if exact else self._rx(values)}
+        fields = [name for name, field in self.EXTRA_FIELDS.items() if field.get('facet') == key]
+        if fields:
+            # Un filtro de los campos propios (Estado: el de ocurrencia, el de origen o el de destino).
+            cond = {'$in': values} if exact else self._rx(values)
+            return {'$or': [{f"answers.{f[name]}": cond} for name in fields]}
         if key == 'search':
             rx = self._rx(values)
             return {'$or': [{'folio': rx},
@@ -881,8 +1074,8 @@ class Tareas(Base):
         return {self._loc_path(): {'$in': locs}} if locs else None
 
     def _list_match(self, actor, facets=None, dateFrom='', dateTo='', filterDate='', extra=None,
-                    now=None, locations=None):
-        match = self._visible_match(actor)
+                    now=None, locations=None, requests_only=False):
+        match = self._visible_match(actor, requests_only)
         conditions = self._facets_conditions(list(facets or []) + list(extra or []), now or self._now_str())
         for cond in (self._date_condition(dateFrom, dateTo, filterDate), self._locations_condition(locations)):
             if cond:
@@ -906,13 +1099,19 @@ class Tareas(Base):
             facets.append({'key': 'overdue', 'values': ['true'], 'exact': True})
         return facets
 
+    def _only_requests(self, requests_only):
+        """ Si la consulta se limita a los tipos de solicitud: lo pidió el front (pantalla Solicitudes)
+        o quien llama solo tiene la key de Solicitudes. """
+        return requests_only in (True, 'true', 'True', 1, '1') or self._requests_only()
+
     def list_tareas(self, page=1, page_size=None, facets=None, dateFrom='', dateTo='', filterDate='',
-                    status=None, priority=None, responsible=None, search='', overdue=None, locations=None):
+                    status=None, priority=None, responsible=None, search='', overdue=None, locations=None,
+                    requests_only=None):
         now = self._now_str()
         actor = self._actor()
         legacy = self._legacy_facets(status, priority, responsible, search, overdue)
         match = self._list_match(actor, facets, dateFrom, dateTo, filterDate, extra=legacy, now=now,
-                                 locations=locations)
+                                 locations=locations, requests_only=self._only_requests(requests_only))
         page = max(int(page or 1), 1)
         page_size = min(max(int(page_size or self.PAGE_SIZE), 1), self.MAX_PAGE_SIZE)
         total = self.cr.count_documents(match)
@@ -926,18 +1125,29 @@ class Tareas(Base):
         """ Campos del buscador y del panel de filtros (FacetSearch / FloatingFiltersDrawer).
         Las llaves son las mismas que entiende _facet_condition. Ubicación y Área ofrecen
         lo que hay en las tareas que ve quien llama (y, en Ubicación, también sus ubicaciones);
-        Especialidad, todo el catálogo. """
+        Especialidad, todo el catálogo.
+        Los Tipos son los que se le ofrecen a quien llama (los de solicitud que la cuenta habilitó, si
+        los hay) y, en una cuenta con solicitudes, se suma Estado (cualquiera de los tres estados).
+        Quien solo tiene la key de Solicitudes no ve el catálogo de empleados ni de especialidades: su
+        filtro de Responsable ofrece solo a quienes la cuenta pone por defecto en sus tipos. """
         actor = self._actor()
-        visible = self._visible_match(actor)
+        enabled = self._types_enabled()
+        requests_only = self._requests_only()
+        visible = self._visible_match(actor, requests_only)
         opts = lambda pairs: [{'value': v, 'label': l} for v, l in pairs]
         names = lambda values: [{'value': v, 'label': v} for v in values]
         in_use = lambda path: [str(v) for v in self.cr.distinct(path, visible) if v]
-        return [
+        if requests_only:
+            defaults = {s['responsible']['user_id']: s['responsible']['name']
+                        for s in enabled.values() if s['responsible']['user_id']}
+            people = [{'value': str(uid), 'label': name} for uid, name in sorted(defaults.items(), key=lambda p: p[1].lower())]
+        else:
+            people = [{'value': str(e['user_id']), 'label': e['name']} for e in self._employees()]
+        fields = [
             {'key': 'folio', 'label': 'Folio', 'type': 'text'},
             {'key': 'title', 'label': 'Título', 'type': 'text'},
-            {'key': 'type', 'label': 'Tipo', 'type': 'enum', 'options': opts(self.TYPES)},
-            {'key': 'responsible', 'label': 'Responsable', 'type': 'enum',
-             'options': [{'value': str(e['user_id']), 'label': e['name']} for e in self._employees()]},
+            {'key': 'type', 'label': 'Tipo', 'type': 'enum', 'options': opts(self._types_for(enabled, requests_only))},
+            {'key': 'responsible', 'label': 'Responsable', 'type': 'enum', 'options': people},
             {'key': 'creator', 'label': 'Creador', 'type': 'text'},
             {'key': 'status', 'label': 'Estatus', 'type': 'enum', 'options': opts(self.STATUSES)},
             {'key': 'priority', 'label': 'Prioridad', 'type': 'enum', 'options': opts(self.PRIORITIES)},
@@ -945,17 +1155,23 @@ class Tareas(Base):
              'options': names(sorted(set(actor['locations']) | set(in_use(self._loc_path())), key=str.lower))},
             {'key': 'area', 'label': 'Área', 'type': 'enum',
              'options': names(sorted(set(in_use(self._area_path())), key=str.lower))},
-            {'key': 'specialty', 'label': 'Especialidad', 'type': 'enum',
-             'options': names(self._specialties(active_only=False))},
-            {'key': 'overdue', 'label': 'Vencidas', 'type': 'enum',
-             'options': [{'value': 'true', 'label': 'Vencidas'}]},
         ]
+        if not requests_only:
+            fields.append({'key': 'specialty', 'label': 'Especialidad', 'type': 'enum',
+                           'options': names(self._specialties(active_only=False))})
+        if enabled:
+            fields.append({'key': 'state', 'label': 'Estado', 'type': 'enum', 'options': names(self.ESTADOS)})
+        fields.append({'key': 'overdue', 'label': 'Vencidas', 'type': 'enum',
+                       'options': [{'value': 'true', 'label': 'Vencidas'}]})
+        return fields
 
-    def count_tareas(self, facets=None, candidates=None, dateFrom='', dateTo='', filterDate='', locations=None):
+    def count_tareas(self, facets=None, candidates=None, dateFrom='', dateTo='', filterDate='', locations=None,
+                     requests_only=None):
         """ Conteo por fila del menú del buscador: cuántas tareas quedarían con los
         facets actuales más ese candidato. Mismo orden que `candidates`. """
         now = self._now_str()
         actor = self._actor()
+        only_requests = self._only_requests(requests_only)
         counts = []
         for cand in candidates or []:
             if not isinstance(cand, dict):
@@ -964,7 +1180,7 @@ class Tareas(Base):
             extra = [{'key': cand.get('key'), 'values': [cand.get('value')], 'exact': cand.get('exact')}]
             counts.append(self.cr.count_documents(
                 self._list_match(actor, facets, dateFrom, dateTo, filterDate, extra=extra, now=now,
-                                 locations=locations)))
+                                 locations=locations, requests_only=only_requests)))
         return counts
 
     def _get_record(self, record_id, write=False):
@@ -981,6 +1197,10 @@ class Tareas(Base):
         rel = self._relation(record, actor)
         if not any(rel.values()):
             self._fail('No tienes acceso a esta tarea.', 403)
+        type_ = (record.get('answers') or {}).get(self.fields['type']) or 'tarea'
+        if not self._is_request(type_) and self._requests_only():
+            # Quien solo tiene la key de Solicitudes no ve las tareas de los tipos base.
+            self._fail('No tienes acceso a esta tarea.', 403)
         if write and not self._acts(rel):
             self._fail('Tu permiso en la ubicación de esta tarea es de solo lectura: puedes verla, '
                        'no cambiarla.', 403)
@@ -990,26 +1210,54 @@ class Tareas(Base):
         record, actor, rel = self._get_record(id)
         return {'tarea': self._detail(record, rel)}
 
+    def _type_option(self, key, label, enabled, actor):
+        """ Un tipo como lo ofrece get_tarea_options: valor, etiqueta, si es solicitud y el esquema de
+        sus campos propios ({key, label, type, required, options | source}; los select de estado traen
+        source 'states', que es options.states). Los de solicitud traen, solo para un supervisor, los
+        defaults de la cuenta con los que se llena el modal de Tareas. """
+        meta = self.TYPE_REGISTRY[key]
+        fields = []
+        for name in self.FIELDSETS.get(meta['fieldset'], ()):
+            field = self.EXTRA_FIELDS[name]
+            item = {'key': name, 'label': field['label'], 'type': field['type'], 'required': key in field['required']}
+            if field['type'] == 'radio':
+                item['options'] = [{'value': v, 'label': l} for v, l in field['options']]
+            if field.get('source'):
+                item['source'] = field['source']
+            fields.append(item)
+        option = {'value': key, 'label': label, 'request': meta['request'], 'fields': fields}
+        if meta['request'] and actor['is_supervisor']:
+            setup = enabled[key]
+            option['defaults'] = {'priority': setup['priority'], 'responsible': setup['responsible']}
+        return option
+
     def get_tarea_options(self):
         actor = self._actor()
         locations = actor['locations']
         areas = self.Location.get_areas_por_uso(locations, uso=self.AREA_USE) if locations else {}
         opts = lambda pairs: [{'value': v, 'label': l} for v, l in pairs]
+        enabled = self._types_enabled()
+        requests_only = self._requests_only()
+        types = self._types_for(enabled, requests_only)
         return {
             'priorities': opts(self.PRIORITIES),
             'statuses': opts(self.STATUSES),
             'transitions': self.TRANSITIONS,
-            'types': opts(self.TYPES),
+            # Los tipos con los que quien llama puede dar de alta (según la key de su menú) y, para
+            # los de solicitud, los 32 estados que ofrecen sus campos.
+            'types': [self._type_option(key, label, enabled, actor) for key, label in types],
+            'states': opts(self.STATE_OPTIONS) if any(self._is_request(key) for key, _ in types) else [],
             'wait_reasons': opts(self.WAIT_REASONS),
             'discard_reasons': opts(self.DISCARD_REASONS),
-            # Solo quien tiene la key de Tareas: es quien puede ver lo que se le asigne.
-            'users': [{'user_id': u['user_id'], 'name': u['name']}
-                      for u in self._employees(only_key=True)],
+            # Solo quien tiene la key de Tareas: es quien puede ver lo que se le asigne. Quien solo tiene
+            # la de Solicitudes no asigna a nadie: el responsable lo pone la configuración.
+            'users': [] if requests_only else [{'user_id': u['user_id'], 'name': u['name']}
+                                                for u in self._employees(only_key=True)],
             # Las ubicaciones del usuario y, por cada una, las áreas que ofrece Tareas
             # (las marcadas con "Utilizar Area en: Tareas", o todas si no hay ninguna marcada).
             'locations': locations,
             'areas': {location: areas.get(location, []) for location in locations},
-            'specialties': [{'value': n, 'label': n} for n in self._specialties()],
+            'specialties': [] if requests_only else [{'value': n, 'label': n} for n in self._specialties()],
             'is_supervisor': actor['is_supervisor'],
         }
 
@@ -1101,6 +1349,73 @@ class Tareas(Base):
         if specialty and specialty not in self._specialties():
             self._fail(f'La especialidad "{specialty}" no existe o está inactiva.')
         return specialty
+
+    def _valid_option(self, value, options, label, required=False):
+        """ Una de las opciones (valor, etiqueta); vacía si no es obligatoria. """
+        value = value.strip() if isinstance(value, str) else ''
+        if not value:
+            if required:
+                self._fail(self._required(label))
+            return ''
+        if value not in dict(options):
+            self._fail(f'{label} "{value}" no es válido.')
+        return value
+
+    def _valid_extra(self, type_, extra, current=None):
+        """ Datos propios de una solicitud (spec 013). `extra` es {llave: valor} como llegó. En un alta
+        (`current` es None) se revisa todo el juego del tipo y falta de un obligatorio se rechaza; en una
+        edición, solo lo que llegó, contra `current` (lo que la tarea ya tiene). Una llave que no es
+        del juego del tipo se rechaza. Regresa {llave: valor limpio}, con '' si se vació. La Fecha de
+        término del viaje no puede ser anterior a la de inicio. """
+        if extra in (None, ''):
+            extra = {}
+        if not isinstance(extra, dict):
+            self._fail('Los datos de la solicitud no son válidos.')
+        meta = self.TYPE_REGISTRY.get(type_) or {}
+        allowed = self.FIELDSETS.get(meta.get('fieldset'), ())
+        for key in extra:
+            if key not in self.EXTRA_FIELDS:
+                self._fail(f'El dato "{key}" no existe.')
+            if key not in allowed:
+                self._fail(f'{self.EXTRA_FIELDS[key]["label"]} no aplica al tipo {meta.get("label") or type_}.')
+        clean = {}
+        for key in (allowed if current is None else [k for k in allowed if k in extra]):
+            field = self.EXTRA_FIELDS[key]
+            noun, value, required = field['noun'], extra.get(key), type_ in field['required']
+            if field['type'] in ('select', 'radio'):
+                clean[key] = self._valid_option(value, field['options'], noun, required)
+            elif field['type'] == 'date':
+                clean[key] = self._valid_date(value, noun)
+                if required and not clean[key]:
+                    self._fail(self._required(noun))
+            else:
+                clean[key] = self._valid_text(value, noun, required=required)
+        values = {**(current or {}), **clean}
+        if values.get('trip_start') and values.get('trip_end') and values['trip_end'] < values['trip_start']:
+            self._fail('La fecha de término del viaje no puede ser anterior a la de inicio.')
+        return clean
+
+    def _derive_title(self, type_, extra, location):
+        """ Título de una solicitud: la plantilla de su tipo con sus datos y la oficina. """
+        values = {key: extra.get(key) or '' for key in self.EXTRA_FIELDS}
+        return self.TYPE_REGISTRY[type_]['title'].format(office=location or '', **values).strip()
+
+    def _default_responsible(self, type_, setup):
+        """ Responsable por defecto de un tipo de solicitud, de "Tipos habilitados". Debe existir en el
+        catálogo de empleados con usuario y tener la key de Tareas, o no vería lo que se le asigne:
+        si no, 400 diciendo qué corregir en Configuración de Tareas. """
+        label = self.TYPE_REGISTRY[type_]['label']
+        where = 'Pide a un administrador que lo configure en Configuración de Tareas > Tipos habilitados.'
+        if not setup['responsible']['user_id']:
+            self._fail(f'El tipo "{label}" no tiene responsable por defecto. {where}')
+        emp = self._employee(setup['responsible']['user_id'])
+        if not emp:
+            self._fail(f'El responsable por defecto del tipo "{label}" ya no está en el catálogo de '
+                       f'empleados con usuario. {where}')
+        if emp['user_id'] not in self._users_with_key():
+            self._fail(f'El responsable por defecto del tipo "{label}" ({emp["name"] or "sin nombre"}) no tiene '
+                       f'acceso a Tareas: le falta la opción de menú Operaciones > Tareas. {where}')
+        return emp
 
     def _valid_evidences(self, evidences):
         out = []
@@ -1218,9 +1533,13 @@ class Tareas(Base):
         record, actor, rel = self._get_record(record_id, write=True)
         a = record.get('answers') or {}
         status = self._status(a)
+        type_ = a.get(self.fields['type']) or 'tarea'
         if action in self.SUPERVISOR_ONLY and not rel['supervisor']:
             self._fail(self._not_supervisor(rel), 403)
+        if self._is_request(type_) and self._requester_only(rel):
+            self._fail(self._requester_denied(action), 403)
         self._check_version(record, updated_at)
+        # (El solicitante de una solicitud ya se rechazó arriba: aquí solo decide el estatus.)
         if not self._can(status, rel)[action]:
             labels = self._labels(self.STATUSES)
             if status == self.ACTION_TO.get(action):
@@ -1231,17 +1550,55 @@ class Tareas(Base):
 
     def create_tarea(self, title='', description='', responsible=None, due_date='', priority='',
                      evidences=None, photos=None, type_='tarea', root_cause='', location='', area='',
-                     specialty=''):
+                     specialty='', extra=None):
         """ Alta de una tarea: nace Asignada, con el evento `creada`. Obligatorios: título,
-        responsable (con la key de Tareas), ubicación y prioridad. """
+        responsable (con la key de Tareas), ubicación y prioridad.
+        Una solicitud (tipo Investigación, Otro, Análisis de zona o Análisis carretero, spec 013) no
+        lleva título, prioridad ni responsable de quien la captura: el título sale de sus datos y
+        la prioridad y el responsable, de "Tipos habilitados" en Configuración de Tareas. Lleva sus
+        datos en `extra`, la descripción es obligatoria y la oficina (la ubicación) debe ser de las
+        de quien captura. Un supervisor puede elegir responsable, prioridad, fecha compromiso, causa
+        raíz y especialidad; de cualquier otra persona se ignoran y rigen los defaults. """
         f = self.fields
         place = self.place_fields
         self._caller_id()
-        title = self._valid_text(title, 'El título', required=True)
-        emp = self._valid_responsible(responsible)
-        type_ = self._valid_choice(type_ or 'tarea', self.TYPES, 'El tipo')
-        location, area = self._valid_place(location, area)
-        specialty = self._valid_specialty(specialty)
+        enabled = self._types_enabled()
+        type_ = self._valid_type(type_, enabled, self._requests_only())
+        if self._is_request(type_):
+            if self._valid_text(title, 'El título'):
+                self._fail('El título de una solicitud lo arma el sistema con sus datos: no lo envíes.')
+            actor = self._actor()
+            manages = actor['is_supervisor']
+            extra = self._valid_extra(type_, extra)
+            location, area = self._valid_place(location, area)
+            if location not in actor['locations']:
+                self._fail(f'La ubicación "{location}" no está en tu registro de Configuración de áreas y '
+                           'empleados: pide que te la asignen.', 403)
+            title = self._derive_title(type_, extra, location)
+            if manages and responsible not in (None, '', [], {}):
+                emp = self._valid_responsible(responsible)
+            else:
+                emp = self._default_responsible(type_, enabled[type_])
+            description = self._valid_text(description, 'La descripción', required=True)
+            if manages:
+                specialty = self._valid_specialty(specialty)
+                root_cause = self._valid_text(root_cause, 'La causa raíz')
+                due_date = self._valid_datetime(due_date)
+                priority = self._valid_priority(priority) if priority else enabled[type_]['priority']
+            else:
+                specialty, root_cause, due_date, priority = '', '', '', enabled[type_]['priority']
+        else:
+            if extra:
+                self._fail('Los datos de una solicitud no aplican a este tipo de tarea.')
+            extra = {}
+            title = self._valid_text(title, 'El título', required=True)
+            emp = self._valid_responsible(responsible)
+            location, area = self._valid_place(location, area)
+            specialty = self._valid_specialty(specialty)
+            description = self._valid_text(description, 'La descripción')
+            root_cause = self._valid_text(root_cause, 'La causa raíz')
+            due_date = self._valid_datetime(due_date)
+            priority = self._valid_priority(priority)
         answers = {
             f['title']: title,
             f['type']: type_,
@@ -1251,18 +1608,18 @@ class Tareas(Base):
             self.areas_obj_id: {place['location']: location, **({place['area']: area} if area else {})},
         }
         answers.update(self._responsible_answer(emp))
-        description = self._valid_text(description, 'La descripción')
         if description:
             answers[f['description']] = description
-        root_cause = self._valid_text(root_cause, 'La causa raíz')
         if root_cause:
             answers[f['root_cause']] = root_cause
         if specialty:
             answers[self.specialties_cat.get('obj_id')] = {self.specialty_fields['name']: specialty}
-        due_date = self._valid_datetime(due_date)
         if due_date:
             answers[f['due_date']] = due_date
-        answers[f['priority']] = self._valid_priority(priority)
+        answers[f['priority']] = priority
+        for key, value in extra.items():
+            if value:
+                answers[f[key]] = value
         evs = self._valid_evidences(evidences)
         if evs:
             answers[f['evidences']] = evs
@@ -1292,16 +1649,25 @@ class Tareas(Base):
 
     def update_tarea(self, id='', title=None, description=None, responsible=None, due_date=None,
                      priority=None, evidences=None, photos=None, type_=None, root_cause=None,
-                     location=None, area=None, specialty=None, updated_at=None):
+                     location=None, area=None, specialty=None, extra=None, updated_at=None):
         """ Edita los datos de una tarea abierta. Solo cambia lo que llega (una llave ausente no
         se toca) y solo deja el evento `editada` si algo cambió. El responsable no se cambia aquí:
-        es reassign_tarea, que además ajusta el estatus. """
+        es reassign_tarea, que además ajusta el estatus.
+        En una solicitud (spec 013) los datos propios van en `extra`, el título no se escribe (se
+        recalcula con sus datos y la oficina), el tipo no se edita y la descripción sigue siendo
+        obligatoria. """
         f = self.fields
         place = self.place_fields
         record, actor, rel = self._get_record(id, write=True)
         a = record.get('answers') or {}
         status = self._status(a)
-        if not self._can(status, rel)['edit']:
+        current_type = a.get(f['type']) or 'tarea'
+        request = self._is_request(current_type)
+        requester = request and self._requester_only(rel)
+        if not self._can(status, rel, current_type)['edit']:
+            if requester and status in self.OPEN_STATUSES:
+                self._fail(f'La solicitud ya está {self._labels(self.STATUSES)[status]}: sus datos ya no se pueden '
+                           'editar. Agrega un comentario si necesitas algo.', 409)
             self._fail(f'La tarea ya está {self._labels(self.STATUSES).get(status, status)}: no admite cambios.', 409)
         self._check_version(record, updated_at)
         if responsible is not None:
@@ -1315,6 +1681,9 @@ class Tareas(Base):
             """ Anota el cambio de un campo solo si el valor es distinto al guardado. """
             if value == current:
                 return
+            if requester and name in self.REQUESTER_LOCKED:
+                self._fail(f'No puedes cambiar {self.EDIT_LABELS[name].lower()}: lo define quien atiende la '
+                           'solicitud.', 403)
             changed.append(name)
             if value in ('', None):
                 remove.append(key)
@@ -1328,15 +1697,21 @@ class Tareas(Base):
                 answers[key] = files
 
         if title is not None:
-            put('title', f['title'], self._valid_text(title, 'El título', required=True), a.get(f['title']) or '')
+            if not request:
+                put('title', f['title'], self._valid_text(title, 'El título', required=True), a.get(f['title']) or '')
+            elif self._valid_text(title, 'El título') != (a.get(f['title']) or ''):
+                self._fail('El título de una solicitud lo arma el sistema con sus datos: no se edita.')
         if description is not None:
-            put('description', f['description'], self._valid_text(description, 'La descripción'),
+            put('description', f['description'], self._valid_text(description, 'La descripción', required=request),
                 a.get(f['description']) or '')
         if root_cause is not None:
             put('root_cause', f['root_cause'], self._valid_text(root_cause, 'La causa raíz'),
                 a.get(f['root_cause']) or '')
         if type_ is not None:
-            put('type', f['type'], self._valid_choice(type_, self.TYPES, 'El tipo'), a.get(f['type']) or 'tarea')
+            if (request or self._is_request(type_)) and type_ != current_type:
+                self._fail('El tipo de una solicitud no se edita: cambiaría sus datos. Descártala y captura otra.')
+            if type_ != current_type:
+                put('type', f['type'], self._valid_choice(type_, self.TYPES, 'El tipo'), current_type)
         if priority is not None:
             put('priority', f['priority'], self._valid_priority(priority), a.get(f['priority']) or '')
         if due_date is not None:
@@ -1355,6 +1730,9 @@ class Tareas(Base):
                 new_area = current['area'] if new_location == current['location'] else ''
             if (new_location or '', new_area or '') != (current['location'] or '', current['area'] or ''):
                 new_location, new_area = self._valid_place(new_location, new_area)
+                if request and new_location != current['location'] and new_location not in actor['locations']:
+                    self._fail(f'La ubicación "{new_location}" no está en tu registro de Configuración de áreas y '
+                               'empleados: pide que te la asignen.', 403)
                 changed += [name for name, new, old in (('location', new_location, current['location']),
                                                         ('area', new_area, current['area']))
                             if new != (old or '')]
@@ -1368,9 +1746,22 @@ class Tareas(Base):
                     self._valid_specialty(new_specialty)
                 put('specialty', self.specialties_cat.get('obj_id'),
                     {self.specialty_fields['name']: new_specialty} if new_specialty else '', self._specialty(a) or '')
+        if extra:
+            if not request:
+                self._fail('Los datos de una solicitud no aplican a este tipo de tarea.')
+            current_extra = self._extra(a, current_type)
+            for key, value in self._valid_extra(current_type, extra, current=current_extra).items():
+                put(key, f[key], value, current_extra[key])
+        if request and any(name in self.EXTRA_FIELDS or name == 'location' for name in changed):
+            # El título se recalcula con los datos y la oficina nuevos.
+            new_extra = {key: (answers[f[key]] if f[key] in answers else '' if f[key] in remove else value)
+                         for key, value in self._extra(a, current_type).items()}
+            new_location = (answers.get(self.areas_obj_id) or {}).get(place['location']) or self._place(a)['location']
+            put('title', f['title'], self._derive_title(current_type, new_extra, new_location),
+                a.get(f['title']) or '')
         if not changed:
             return {'id': str(record['_id']), 'status': status, 'updated_at': self._iso(record.get('updated_at'))}
-        names = ', '.join(self.EDIT_LABELS[n] for n in changed)
+        names = ', '.join(self.EDIT_LABELS.get(n, n) for n in changed)
         return self._save(record, answers, [('editada', f'Editada: {names}', {'campos': changed})], remove=remove)
 
     def start_tarea(self, id='', comment='', updated_at=None):
@@ -1409,18 +1800,28 @@ class Tareas(Base):
         return self._save(record, answers, [('reanudada', text, {'segundos_pausada': seconds})], comment,
                           remove=[f['paused_since']])
 
-    def complete_tarea(self, id='', comment='', closing_photos=None, updated_at=None):
-        """ En progreso -> Completada. El comentario y las fotos de cierre son opcionales. """
+    def complete_tarea(self, id='', comment='', closing_photos=None, closing_files=None, updated_at=None):
+        """ En progreso -> Completada. El comentario y las fotos de cierre son opcionales. Una
+        solicitud (spec 013) se cierra con su informe: al menos un archivo en `closing_files`. """
         f = self.fields
         record, a, status = self._guard(id, 'complete', updated_at)
         photos = self._valid_evidences(closing_photos)
+        files = self._valid_evidences(closing_files)
+        if self._is_request(a.get(f['type'])) and not files:
+            self._fail('Para completar una solicitud entrega el informe: sube al menos un archivo en '
+                       'Archivos de cierre.')
         comment = self._valid_text(comment, 'El comentario')
         answers = {f['status']: 'completada', f['closed_at']: self._now_str()}
-        text = 'Tarea completada'
+        parts, detail = [], {'fotos': len(photos)}
         if photos:
             answers[f['closing_photos']] = photos
-            text += f" con {len(photos)} foto{'' if len(photos) == 1 else 's'} de cierre"
-        return self._save(record, answers, [('completada', text, {'fotos': len(photos)})], comment)
+            parts.append(f"{len(photos)} foto{'' if len(photos) == 1 else 's'} de cierre")
+        if files:
+            answers[f['closing_files']] = files
+            parts.append(f"{len(files)} archivo{'' if len(files) == 1 else 's'} de cierre")
+            detail['archivos'] = len(files)
+        text = 'Tarea completada' + (f" con {' y '.join(parts)}" if parts else '')
+        return self._save(record, answers, [('completada', text, detail)], comment)
 
     def discard_tarea(self, id='', discard_reason='', justification='', updated_at=None):
         """ Cualquier estatus abierto -> Descartada. Solo el supervisor de la ubicación; exige
