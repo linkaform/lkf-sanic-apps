@@ -13,6 +13,10 @@
    alta su propio usuario de relación, deja la Conexión Aceptada y responde con
    sus credenciales, cifradas. El contratista guarda su Conexión Aceptada y le
    pide los contratos que ya existían.
+   Con las credenciales llega el _id de la empresa propia del contratista: si
+   el cliente lo tenía dado de alta con otro, le cambia el _id y repunta sus
+   referencias (`cnx_cambiar_id_empresa`), así contratista_id, dueño de
+   documentos, etc. son el mismo id en las dos cuentas.
 
 Las API keys viajan solo entre servidores, cifradas con una llave X25519
 efímera (ECDH): el cliente publica su llave pública en ver_invitacion (privada
@@ -312,6 +316,14 @@ class ConexionesMixin:
         if otra:
             self._cnx_error(f"La cuenta {cuenta} ya está conectada con {ra.get(fr['cliente']) or 'este cliente'} "
                             f"por la relación {otra}. Usa esa relación para sus contratos.", 409)
+        # El contratista ya existía aquí con un _id nuestro: toma el de su
+        # empresa propia, así contratista_id es igual en las dos cuentas.
+        # Antes del alta de usuarios: si falla, la invitación sigue vigente.
+        empresa_remota = str(cred.get("empresa_id") or "")
+        if emp and empresa_remota and empresa_remota != str(emp["_id"]):
+            self.cnx_cambiar_id_empresa(emp["_id"], empresa_remota, extra={fe["cuenta_id"]: cuenta})
+            emp = self._ctr_get(self.EMPRESAS_FORM, empresa_remota)
+            previa = cuenta
         username = _usuario(self.sync_mi_cuenta(), cuenta, ra.get(fr['folio']) or str(rel['_id'])[-6:])
         user_id, api_key = self.cnx_alta_usuario(username, f"Sync cuenta {cuenta} · {ra.get(fr['contratista']) or ''}")
         a.update({
@@ -326,6 +338,89 @@ class ConexionesMixin:
             yo.upsert(self.EMPRESAS_FORM, str(emp["_id"]), {**emp["answers"], fe["cuenta_id"]: cuenta}, "canjear_invitacion")
         return {"cuenta": self.sync_mi_cuenta(), "relacion_id": str(rel["_id"]), "relacion": a.get(fx["relacion"]),
                 "credenciales": sync_cifrar(json.dumps({"username": username, "api_key": api_key}), secreto, "canje")}
+
+    # ------------------------------------------ mismo _id de empresa en las dos
+
+    def _cnx_refs_empresa(self):
+        """[(form_id, [(grupo o None, campo)])]: lo que apunta a una empresa por _id."""
+        F = self.ctr_f
+        fr, fc, fd = F["relaciones_entre_empresas"], F["contratos_de_servicio"], F["documentos_de_cumplimiento"]
+        refs = [
+            (self.RELACIONES_FORM, [(None, fr["cliente_id"]), (None, fr["contratista_id"])]),
+            (self.CONTRATOS_FORM, [(None, fc["cliente_id"]), (None, fc["contratista_id"])]),
+            (self.DOCUMENTOS_FORM, [(None, fd["dueno_empresa_id"]), (fd["compartido_con"], fd["compartido_con_id"]),
+                                    (fd["aprobaciones"], fd["aprobacion_cliente_id"])]),
+            (self.CUMPLIMIENTO_FORM, [(None, F["cumplimiento_de_requerimientos"]["sujeto_empresa_id"])]),
+            (getattr(getattr(self, "Employee", None), "EMPLEADOS", None), [(None, F["empleados"]["empresa_id"])]),
+            (getattr(self, "ACTIVOS_FORM", None), [(None, F["activos_fijos"]["empresa_id"])]),
+            (getattr(self, "MANTENIMIENTOS_FORM", None), [(None, F["mantenimientos_de_activos"]["empresa_id"])]),
+            (getattr(self, "SANCIONES_FORM", None), [(None, F["sanciones"]["empresa_id"]),
+                                                     (None, F["sanciones"]["registra_id"])]),
+        ]
+        return [(form, campos) for form, campos in refs if form]
+
+    @staticmethod
+    def _cnx_repuntar(answers, campos, viejo, nuevo):
+        """answers con `viejo` cambiado por `nuevo` en esos campos; None si no lo traía."""
+        a, cambio = dict(answers), False
+        for grupo, campo in campos:
+            if grupo is None:
+                if str(a.get(campo) or "") == viejo:
+                    a[campo], cambio = nuevo, True
+            elif isinstance(a.get(grupo), list):
+                filas = []
+                for x in a[grupo]:
+                    if isinstance(x, dict) and str(x.get(campo) or "") == viejo:
+                        x, cambio = {**x, campo: nuevo}, True
+                    filas.append(x)
+                a[grupo] = filas
+        return a if cambio else None
+
+    def cnx_cambiar_id_empresa(self, viejo, nuevo, extra=None, simular=False):
+        """Le pone a la empresa `viejo` el _id `nuevo` (el de su empresa propia
+        en la cuenta del contratista) y repunta todo lo que la referencia.
+
+        Orden: alta con el _id nuevo, repunte, baja del viejo. Se puede
+        reintentar: sigue con lo que aún apunta a `viejo`. `simular` solo
+        cuenta lo que cambiaría."""
+        viejo, nuevo = str(viejo or ""), str(nuevo or "")
+        try:
+            oid = ObjectId(nuevo)
+        except Exception:  # noqa: BLE001
+            self._cnx_error("El id de la empresa del contratista no es válido.", 400)
+        if viejo == nuevo:
+            return {"viejo": viejo, "nuevo": nuevo, "registros": 0, "por_forma": {}}
+        fe = self.ctr_f["empresas"]
+        emp_viejo = self._ctr_get(self.EMPRESAS_FORM, viejo)
+        ocupado = self.cr.find_one({"_id": oid}, {"form_id": 1, "answers": 1, "deleted_at": 1})
+        if ocupado:
+            es_empresa = ocupado.get("form_id") == self.EMPRESAS_FORM and not ocupado.get("deleted_at")
+            folio = lambda r: (r.get("answers") or {}).get(fe["folio"])  # noqa: E731
+            # Reintento: el alta ya se hizo (mismo folio) o ya se borró el viejo.
+            if not (es_empresa and (not emp_viejo or folio(ocupado) == folio(emp_viejo))):
+                self._cnx_error("El id de la empresa del contratista ya lo usa otro registro en esta cuenta.", 409)
+        elif not emp_viejo:
+            self._cnx_error("La empresa del contratista no existe en esta cuenta.", 404)
+
+        cambios, por_forma = [], {}
+        for form, campos in self._cnx_refs_empresa():
+            ors = [{f"answers.{c}" if g is None else f"answers.{g}.{c}": viejo} for g, c in campos]
+            for r in self._ctr_find(form, {"$or": ors}):
+                a = self._cnx_repuntar(r.get("answers") or {}, campos, viejo, nuevo)
+                if a is not None:
+                    cambios.append((form, str(r["_id"]), a))
+                    por_forma[form] = por_forma.get(form, 0) + 1
+        resumen = {"viejo": viejo, "nuevo": nuevo, "registros": len(cambios), "por_forma": por_forma}
+        if simular:
+            return resumen
+        yo = self.sync_yo_remoto()
+        if emp_viejo and not ocupado:
+            yo.upsert(self.EMPRESAS_FORM, nuevo, {**emp_viejo["answers"], **(extra or {})}, "cambiar_id_empresa")
+        for form, rid, a in cambios:
+            yo.reemplazar(form, rid, a, "cambiar_id_empresa")
+        if emp_viejo:
+            yo.borrar([viejo])
+        return resumen
 
     def _sync_in_pedir_contratos(self, yo, relacion_id, p):
         """El contratista recién conectado pide los contratos que ya existían."""
@@ -392,9 +487,11 @@ class ConexionesMixin:
 
         username = _usuario(self.sync_mi_cuenta(), cuenta, inv.get('relacion_folio') or relacion_id[-6:])
         user_id, api_key = self.cnx_alta_usuario(username, f"Sync cuenta {cuenta} · {inv.get('cliente') or ''}")
+        # empresa_id: el cliente le pone ese _id a su registro de esta empresa.
+        mias = {"username": username, "api_key": api_key, "empresa_id": str(propia["_id"])}
         res = self._cnx_llamar_publico(cuenta, "canjear_invitacion", {
             "conexion_id": conexion_id, "token": token, "llave": _x25519_publica(mia),
-            "credenciales": sync_cifrar(json.dumps({"username": username, "api_key": api_key}), secreto, "canje")}) or {}
+            "credenciales": sync_cifrar(json.dumps(mias), secreto, "canje")}) or {}
         try:
             cred = json.loads(sync_descifrar(res.get("credenciales"), secreto, "canje"))
         except (SyncError, ValueError, TypeError):
