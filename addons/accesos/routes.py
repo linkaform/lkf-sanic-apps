@@ -3119,6 +3119,26 @@ async def post_get_qr_empleado(request: Request):
     return json({"data": response}, status=200)
 
 
+@accesos_bp.post("/empleados/buscar_qr_caseta")
+async def post_buscar_qr_caseta(request: Request):
+    response = await asyncio.to_thread(service.buscar_qr_caseta, _ocr_payload(request).get("qr_code"))
+    return json({"data": response}, status=200)
+
+
+@accesos_bp.post("/empleados/acceso_empleado")
+async def post_acceso_empleado(request: Request):
+    p = _ocr_payload(request)
+    response = await asyncio.to_thread(service.acceso_empleado, p.get("qr_code"), p.get("location"), p.get("area"))
+    return json({"data": response}, status=200)
+
+
+@accesos_bp.post("/empleados/salida_empleado")
+async def post_salida_empleado(request: Request):
+    p = _ocr_payload(request)
+    response = await asyncio.to_thread(service.salida_empleado, p.get("qr_code"), p.get("location"), p.get("area"))
+    return json({"data": response}, status=200)
+
+
 @accesos_bp.post("/empleados/vetar_empleado")
 async def post_vetar_empleado(request: Request):
     p = _ocr_payload(request)
