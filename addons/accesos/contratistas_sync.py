@@ -214,6 +214,12 @@ class SyncRemoto:
             raise SyncError(f"No se pudo actualizar {record_id} en la cuenta {self.account_id}", res)
         return "actualizado"
 
+    def reemplazar(self, form_id, record_id, answers, accion="sync"):
+        """PATCH de un registro que ya existe aquí (`answers` va completo)."""
+        res = self.api.patch_record(data=self._metadata(form_id, answers, accion), record_id=str(record_id))
+        if res.get("status_code") not in (200, 201, 202):
+            raise SyncError(f"No se pudo actualizar {record_id} en la cuenta {self.account_id}", res)
+
     def borrar(self, record_ids):
         ids = [str(i) for i in record_ids]
         if ids:
