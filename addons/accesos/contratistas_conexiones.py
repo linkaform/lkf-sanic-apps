@@ -321,7 +321,7 @@ class ConexionesMixin:
         # Antes del alta de usuarios: si falla, la invitación sigue vigente.
         empresa_remota = str(cred.get("empresa_id") or "")
         if emp and empresa_remota and empresa_remota != str(emp["_id"]):
-            self.cnx_cambiar_id_empresa(emp["_id"], empresa_remota, extra={fe["cuenta_id"]: cuenta})
+            self.cnx_cambiar_id_empresa(emp["_id"], empresa_remota, cuenta)
             emp = self._ctr_get(self.EMPRESAS_FORM, empresa_remota)
             previa = cuenta
         username = _usuario(self.sync_mi_cuenta(), cuenta, ra.get(fr['folio']) or str(rel['_id'])[-6:])
@@ -376,13 +376,14 @@ class ConexionesMixin:
                 a[grupo] = filas
         return a if cambio else None
 
-    def cnx_cambiar_id_empresa(self, viejo, nuevo, extra=None, simular=False):
+    def cnx_cambiar_id_empresa(self, viejo, nuevo, cuenta, simular=False):
         """Le pone a la empresa `viejo` el _id `nuevo` (el de su empresa propia
-        en la cuenta del contratista) y repunta todo lo que la referencia.
+        en la cuenta `cuenta` del contratista) y repunta todo lo que la referencia.
 
-        Orden: alta con el _id nuevo, repunte, baja del viejo. Se puede
-        reintentar: sigue con lo que aún apunta a `viejo`. `simular` solo
-        cuenta lo que cambiaría."""
+        Orden: alta con el _id nuevo (con `cuenta_id`), repunte, baja del
+        viejo. Se puede reintentar: sigue con lo que aún apunta a `viejo`.
+        `nuevo` llega de la otra cuenta: si ya existe aquí solo se acepta como
+        reintento de este mismo cambio. `simular` solo cuenta lo que cambiaría."""
         viejo, nuevo = str(viejo or ""), str(nuevo or "")
         try:
             oid = ObjectId(nuevo)
@@ -390,14 +391,25 @@ class ConexionesMixin:
             self._cnx_error("El id de la empresa del contratista no es válido.", 400)
         if viejo == nuevo:
             return {"viejo": viejo, "nuevo": nuevo, "registros": 0, "por_forma": {}}
+        cuenta = str(cuenta or "")
+        if not cuenta:
+            self._cnx_error("Falta la cuenta del contratista.", 400)
         fe = self.ctr_f["empresas"]
+        campo = lambda r, k: str(((r or {}).get("answers") or {}).get(fe[k]) or "")  # noqa: E731
         emp_viejo = self._ctr_get(self.EMPRESAS_FORM, viejo)
+        if emp_viejo and (campo(emp_viejo, "es_propia") == _opt("Sí")
+                          or campo(emp_viejo, "cuenta_id") not in ("", cuenta)):
+            self._cnx_error("Esa empresa no es la de la cuenta del contratista.", 409)
         ocupado = self.cr.find_one({"_id": oid}, {"form_id": 1, "answers": 1, "deleted_at": 1})
         if ocupado:
-            es_empresa = ocupado.get("form_id") == self.EMPRESAS_FORM and not ocupado.get("deleted_at")
-            folio = lambda r: (r.get("answers") or {}).get(fe["folio"])  # noqa: E731
-            # Reintento: el alta ya se hizo (mismo folio) o ya se borró el viejo.
-            if not (es_empresa and (not emp_viejo or folio(ocupado) == folio(emp_viejo))):
+            # Reintento de este mismo cambio: el alta ya se hizo (empresa viva,
+            # no propia, de esta cuenta y con el mismo folio, no vacío) o el
+            # viejo ya se borró. Cualquier otro registro con ese _id: 409.
+            reintento = (ocupado.get("form_id") == self.EMPRESAS_FORM and not ocupado.get("deleted_at")
+                         and campo(ocupado, "es_propia") != _opt("Sí") and campo(ocupado, "cuenta_id") == cuenta
+                         and (not emp_viejo or (campo(emp_viejo, "folio")
+                                                and campo(ocupado, "folio") == campo(emp_viejo, "folio"))))
+            if not reintento:
                 self._cnx_error("El id de la empresa del contratista ya lo usa otro registro en esta cuenta.", 409)
         elif not emp_viejo:
             self._cnx_error("La empresa del contratista no existe en esta cuenta.", 404)
@@ -415,7 +427,7 @@ class ConexionesMixin:
             return resumen
         yo = self.sync_yo_remoto()
         if emp_viejo and not ocupado:
-            yo.upsert(self.EMPRESAS_FORM, nuevo, {**emp_viejo["answers"], **(extra or {})}, "cambiar_id_empresa")
+            yo.upsert(self.EMPRESAS_FORM, nuevo, {**emp_viejo["answers"], fe["cuenta_id"]: cuenta}, "cambiar_id_empresa")
         for form, rid, a in cambios:
             yo.reemplazar(form, rid, a, "cambiar_id_empresa")
         if emp_viejo:
