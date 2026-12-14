@@ -663,6 +663,14 @@ Detalles que importan:
   `couchdb`/`pkg_resources` (`auth.py:74-79`), y por eso `contratistas_sdk.py`
   no lleva prints de debug (comentario en sus líneas 8-11: por ahí pasan
   contraseñas).
+- **Un error de Sanic termina el script con error.** Si la ruta responde
+  `>= 400`, `dispatch()` llama a `raise_for_error()` y lanza
+  `Exception('{"exception": {title, msg, status_code}}')`. El traceback cae en
+  stderr y el runner responde `success: false` / `error.exception`, igual que
+  un `LKFException` de addons. Sin esto, el script escribía el cuerpo del error
+  en stdout y el front lo recibía como éxito. El traceback de Sanic va a stdout
+  (`_print_trace`) y llega al `log`, no a la excepción. Quien necesite revisar
+  el status por su cuenta pasa `raise_errors=False`.
 
 ---
 
