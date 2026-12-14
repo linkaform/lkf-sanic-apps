@@ -949,14 +949,16 @@ class EmpleadosMixin:
         return rec
 
     def get_qr_empleado(self, empleado_id):
-        """QR para registrar entrada en caseta: lleva el id del empleado."""
+        """QR para registrar entrada en caseta: lleva el id del empleado con prefijo EMP:."""
         import qrcode
+        from .contratistas_acceso import qr_empleado
         d = self.get_empleado(empleado_id)
-        img = qrcode.make(d["id"])
+        contenido = qr_empleado(d["id"])
+        img = qrcode.make(contenido)
         b = io.BytesIO()
         img.save(b, format="PNG")
         motivo = "Empleado vetado" if d.get("vetado") else ("Empleado desactivado" if d["estatus"] != "Activo" else None)
-        out = {"contenido": d["id"], "activo": d["qr_activo"], "nombre": d["nombre"], "folio": d["folio"],
+        out = {"contenido": contenido, "activo": d["qr_activo"], "nombre": d["nombre"], "folio": d["folio"],
                "imagen": "data:image/png;base64," + base64.b64encode(b.getvalue()).decode()}
         if motivo:
             out["motivo_inactivo"] = motivo
