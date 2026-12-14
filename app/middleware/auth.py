@@ -20,6 +20,7 @@ SANIC_PORT = int(os.getenv('PORT', 8010))
 warnings.filterwarnings('ignore', category=UserWarning, module='couchdb')
 
 import requests
+import simplejson
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from sanic import Sanic
@@ -162,7 +163,41 @@ def _print_trace(response):
               f"HTTP {response.status_code} ---\n{body['traceback']}")
 
 
-def dispatch(end_point, module='accesos', params={}, method='get', **kwargs):
+def raise_for_error(response):
+    """Si sanic respondio un error (>= 400) lo relanza como excepcion.
+
+    Sin esto el script escribe el cuerpo del error en stdout, el runner lo toma
+    como exito (HTTP 200 / success: true) y el front dice "guardado" sin haber
+    guardado nada. Con la excepcion, el traceback termina en stderr como
+    `Exception: {"exception": {...}}`, que el runner (y el mini-back) regresan
+    como success: false / error.exception, igual que un LKFException de addons.
+    """
+    if response.status_code < 400:
+        return
+    try:
+        body = response.json()
+    except ValueError:
+        body = {}
+    if not isinstance(body, dict):
+        body = {'msg': [str(body)]}
+    exception = body.get('exception') if isinstance(body.get('exception'), dict) else body
+    # El traceback ya lo volco _print_trace en stdout (llega al log); no se manda
+    # al front dentro de la excepcion.
+    exception = {k: v for k, v in exception.items() if k not in ('traceback', 'request_id')}
+    exception.setdefault('title', 'Error')
+    exception.setdefault('msg', [str(exception.get('error') or response.text[:300]
+                                     or 'HTTP %s' % response.status_code)])
+    exception.setdefault('status_code', response.status_code)
+    raise Exception(simplejson.dumps({'exception': exception}))
+
+
+def dispatch(end_point, module='accesos', params={}, method='get', raise_errors=True, **kwargs):
+    """Llama a la ruta /<module>/<end_point> de este mismo sanic.
+
+    Con status >= 400 lanza (raise_for_error): el script termina con error y el
+    front recibe success: false. raise_errors=False regresa la respuesta cruda
+    para el script que quiera revisar el status por su cuenta.
+    """
     headers = {
         'Authorization': kwargs.get('jwt',kwargs.get('Bearer')),
         'Content-Type': 'application/json',
@@ -184,4 +219,6 @@ def dispatch(end_point, module='accesos', params={}, method='get', **kwargs):
     else:
         response = _connection_client.get(url, params=params, headers=headers)
     _print_trace(response)
+    if raise_errors:
+        raise_for_error(response)
     return response
