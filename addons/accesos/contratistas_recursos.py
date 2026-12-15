@@ -15,7 +15,7 @@ en clave10/src/types/contratistas/contratos.ts.
 """
 import re
 
-from .contratistas_contratos import _int, label, opt
+from .contratistas_contratos import _int, _num, label, opt
 
 TIPOS = ["Servicio", "Perfil", "Equipo"]
 CLASES = ["Equipo", "Vehículo", "Herramienta"]
@@ -180,7 +180,7 @@ class RecursosMixin:
         contratos = [{"id": str(c["_id"]), "folio": c["answers"].get(fc["folio"]) or "",
                       "objeto": c["answers"].get(fc["objeto"]) or "",
                       "contratista": c["answers"].get(fc["contratista"]) or "",
-                      "cumplimiento_pct": c["answers"].get(fc["cumplimiento_pct"]) or 0}
+                      "cumplimiento_pct": _num(c["answers"].get(fc["cumplimiento_pct"]))}
                      for c in self._req_contratos([str(recurso_id)])
                      if str(c["answers"].get(fc["cliente_id"]) or "") == mi_empresa]
         return {"requerimientos": requerimientos, "contratos": contratos}

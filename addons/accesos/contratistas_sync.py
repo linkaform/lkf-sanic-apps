@@ -735,7 +735,8 @@ class SyncContratosMixin:
         campos = p.get("campos") or {}
         nuevos = {fc[k]: campos.get(k) for k in self._SYNC_CAMPOS_CONTRATO if k in campos}
         if any(aa.get(k) != v for k, v in nuevos.items()):
-            yo._ctr_patch(yo.CONTRATOS_FORM, contrato_id, {**aa, **nuevos}, "sync_cumplimiento")
+            from .contratistas_cumplimiento import con_pct
+            yo._ctr_patch(yo.CONTRATOS_FORM, contrato_id, con_pct(aa, nuevos), "sync_cumplimiento")
         return {"contrato": contrato_id, "filas": len(llegan), "escritas": escritas, "borradas": len(sobran)}
 
     def _sync_in_aceptar_contrato(self, yo, relacion_id, p):

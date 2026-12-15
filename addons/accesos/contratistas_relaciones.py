@@ -197,7 +197,7 @@ class RelacionesMixin:
             "fecha_alta": a.get(f["fecha_alta"]) or "",
             "notas": a.get(f["notas"]) or "",
             "num_contratos": nums.get(rid, 0),
-            "cumplimiento_pct": _num(a.get(f["cumplimiento_pct"])) or 0,
+            "cumplimiento_pct": _num(a.get(f["cumplimiento_pct"])),
             "ultima_notificacion": self.ntf_ultima(a),  # MX-03-B
         }
 
@@ -212,7 +212,7 @@ class RelacionesMixin:
             "folio": a.get(f["folio"]) or "",
             **self._rel_empresa_fila(str(a.get(f[lado]) or ""), cache),
             "num_contratos": nums.get(rid, 0),
-            "cumplimiento_pct": _num(a.get(f["cumplimiento_pct"])) or 0,
+            "cumplimiento_pct": _num(a.get(f["cumplimiento_pct"])),
             "estatus": label(ESTATUS_RELACION, a.get(f["estatus"])) or "Activo",
             "ultima_notificacion": self.ntf_ultima(a),  # MX-03-B
         }
@@ -300,7 +300,6 @@ class RelacionesMixin:
             f["estatus"]: opt("Activo"),
             f["fecha_alta"]: self._ctr_hoy().isoformat(),
             f["num_contratos"]: 0,
-            f["cumplimiento_pct"]: 0,
             f["requerimientos_asignados"]: self._rel_asignados_in(
                 [i for i, r in self._rel_reqs_empresa().items() if r["limitante"]]),
         }
