@@ -301,10 +301,11 @@ class ContratosMixin:
             "estatus": label(ESTATUS, a.get(f["estatus"])) or "En documentación",
             "motivo_estatus": a.get(f["motivo_estatus"]) or None,
             "cumplimiento": {
-                "total": _num(a.get(f["cumplimiento_pct"])) or 0,
-                "contrato": _num(a.get(f["cumplimiento_contrato_pct"])) or 0,
-                "empleados": _num(a.get(f["cumplimiento_empleados_pct"])) or 0,
-                "periodicos": _num(a.get(f["cumplimiento_periodicos_pct"])) or 0,
+                # None = sin requerimientos que apliquen (o aún sin calcular).
+                "total": _num(a.get(f["cumplimiento_pct"])),
+                "contrato": _num(a.get(f["cumplimiento_contrato_pct"])),
+                "empleados": _num(a.get(f["cumplimiento_empleados_pct"])),
+                "periodicos": _num(a.get(f["cumplimiento_periodicos_pct"])),
             },
         }
         return {k: v for k, v in out.items() if v is not None}
@@ -606,8 +607,6 @@ class ContratosMixin:
             f["contratista_id"]: rel["contratista_id"], f["contratista"]: rel["contratista"],
             f["permite_subcontratacion"]: a.get(f["permite_subcontratacion"]) or opt("No"),
             f["estatus"]: opt("En documentación"),
-            f["cumplimiento_pct"]: 0, f["cumplimiento_contrato_pct"]: 0,
-            f["cumplimiento_empleados_pct"]: 0, f["cumplimiento_periodicos_pct"]: 0,
         })
         # Relación con conexión aceptada a la cuenta del contratista: el contrato
         # nace Pendiente y se le manda (contratistas_sync.py).
