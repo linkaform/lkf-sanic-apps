@@ -10727,6 +10727,13 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
         valor = self._valor_opcion(estatus) or 'abierta'
         return self.ESTATUS_TAREA_ANTERIOR.get(valor, valor)
 
+    def _archivos_tarea(self, archivos):
+        """ Evidencia (fotos) o documentos de una tarea: solo los que traen liga. """
+        return [
+            {'file_name': a.get('file_name', ''), 'file_url': a['file_url']}
+            for a in (archivos or []) if isinstance(a, dict) and a.get('file_url')
+        ]
+
     def _answers_acciones_correctivas(self, acciones):
         grupo = []
         for c in acciones or []:
@@ -10739,6 +10746,8 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
                 self.incidence_fields['tipo_responsable_accion_correctiva']: self._valor_opcion(c.get('responsable_tipo') or 'empleado'),
                 self.incidence_fields['responsable_accion_correctiva']: c.get('responsable', ''),
                 self.incidence_fields['estatus_accion_correctiva']: self._estatus_tarea(c.get('estatus')),
+                self.incidence_fields['evidencia_accion_correctiva']: self._archivos_tarea(c.get('evidencia')),
+                self.incidence_fields['documento_accion_correctiva']: self._archivos_tarea(c.get('documento')),
             })
         return grupo
 
@@ -10754,6 +10763,8 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
                 'responsable_tipo': etiquetas_responsable.get(r.get(self.incidence_fields['tipo_responsable_accion_correctiva'], ''), 'Empleado'),
                 'responsable': r.get(self.incidence_fields['responsable_accion_correctiva'], ''),
                 'estatus': estatus.replace('_', ' ').capitalize(),
+                'evidencia': self._archivos_tarea(r.get(self.incidence_fields['evidencia_accion_correctiva'])),
+                'documento': self._archivos_tarea(r.get(self.incidence_fields['documento_accion_correctiva'])),
             })
         return res
 
