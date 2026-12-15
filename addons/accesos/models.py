@@ -822,6 +822,8 @@ class AccesosModel(Base):
             'tipo_responsable_accion_correctiva':'6ad13ed648eb4362cfc672a4',
             'responsable_accion_correctiva':'6ad13ed648eb4362cfc672a5',
             'estatus_accion_correctiva':'6ad13ed648eb4362cfc672a6',
+            'evidencia_accion_correctiva':'6b21c8b3340d2aa472aceb28',
+            'documento_accion_correctiva':'6b21cb7e758905b07a79076c',
             #---Seguimientos: quién registró cada uno (empleado de la sesión)
             'registrado_por_seguimiento':'6ad1bc37140c8bd3f32a8361',
             'falla_generada_url':'6ad2b74f9c69fe794fa8a9fc',
