@@ -2378,7 +2378,7 @@ async def post_get_bitac_transportista_records(request: Request):
     allowed_params = [
         "date_from", "date_to", "tipo_de_vehiculo", "proveedor_cliente", "anden_asignado",
         "estatus", "tipo_de_operacion", "conductor", "material", "search",
-        "skip", "limit", "pagination", "facets",
+        "skip", "limit", "pagination", "facets", "locations",
     ]
     filters = {k: payload.get(k) for k in allowed_params if payload.get(k) is not None}
     if filters.get('skip') is not None:
@@ -2465,6 +2465,7 @@ async def post_get_search_counts_transportistas(request: Request):
     response = service.get_search_counts_transportistas(
         date_from=payload.get("date_from"),
         date_to=payload.get("date_to"),
+        locations=payload.get("locations"),
         facets=payload.get("facets", []) or [],
         candidates=payload.get("candidates", []) or [],
     )

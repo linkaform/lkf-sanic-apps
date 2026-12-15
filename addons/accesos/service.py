@@ -18207,7 +18207,7 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
             'material': {'label': 'Material', 'paths': [f'answers.{f["grupo_materiales"]}.{f["producto_material"]}']},
         }
 
-    def transportistas_base_match(self, date_from=None, date_to=None):
+    def transportistas_base_match(self, date_from=None, date_to=None, locations=None):
         f = self.bitacora_transportista_fields
         match_filters = {
             'form_id': self.BITACORA_TRANSPORTISTAS,
@@ -18224,18 +18224,29 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
             match_filters[fecha_field] = {'$gte': date_from}
         elif date_to:
             match_filters[fecha_field] = {'$lte': date_to}
+        # Sin locations no se filtra: la app móvil todavía no las manda.
+        if locations:
+            values = locations if isinstance(locations, list) else [locations]
+            ubicacion_field = f'answers.{self.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID}.{self.mf["ubicacion"]}'
+            match_filters['$and'] = [{'$or': [
+                {ubicacion_field: {'$in': values}},
+                # Los programados anteriores a 2612-1804 no guardaban ubicación: se
+                # muestran en todas para no perder llegadas pendientes.
+                {f'answers.{f["estatus"]}': 'programado', ubicacion_field: {'$in': [None, '']}},
+            ]}]
         return match_filters
 
     def get_bitac_transportista_records(self, date_from=None, date_to=None,
                                          tipo_de_vehiculo=None, proveedor_cliente=None, anden_asignado=None,
                                          estatus=None, tipo_de_operacion=None, conductor=None, material=None,
-                                         search=None, skip=0, limit=None, pagination=False, facets=[]):
+                                         search=None, skip=0, limit=None, pagination=False, facets=[],
+                                         locations=None):
         f = self.bitacora_transportista_fields
-        match_filters = self.transportistas_base_match(date_from, date_to)
+        match_filters = self.transportistas_base_match(date_from, date_to, locations)
         # Buscador avanzado: los filtros del panel y las búsquedas llegan como facets.
         facet_conditions = self.build_facets_match(self.transportistas_search_fields(), facets)
         if facet_conditions:
-            match_filters['$and'] = facet_conditions
+            match_filters['$and'] = match_filters.get('$and', []) + facet_conditions
 
         if tipo_de_vehiculo:
             values = tipo_de_vehiculo if isinstance(tipo_de_vehiculo, list) else [tipo_de_vehiculo]
@@ -19465,8 +19476,8 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
     def get_search_fields_transportistas(self):
         return self.search_fields_config(self.transportistas_search_fields())
 
-    def get_search_counts_transportistas(self, date_from=None, date_to=None, facets=[], candidates=[]):
-        base_match = self.transportistas_base_match(date_from, date_to)
+    def get_search_counts_transportistas(self, date_from=None, date_to=None, facets=[], candidates=[], locations=None):
+        base_match = self.transportistas_base_match(date_from, date_to, locations)
         return self.count_facet_candidates(base_match, self.transportistas_search_fields(), facets, candidates)
 
     def get_inspeccion_record(self, record_id, tipo):
@@ -20112,6 +20123,10 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
                     bf['proveedor_cliente']:     mat.get('proveedor_cliente', ''),
                     bf['orden_de_compra']:       mat.get('orden_compra', ''),
                     bf['anden_asignado']:        lugar.get('anden', ''),
+                    self.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID: {
+                        self.mf['ubicacion']:   lugar.get('ubicacion') or '',
+                        self.mf['nombre_area']: lugar.get('area') or '',
+                    },
                 },
             })
             res_stub = self.lkf_api.post_forms_answers(b_metadata)
