@@ -11,9 +11,19 @@ from sanic.response import json
 
 from config.account_settings import *
 
-from lkf_addons.operaciones.app import Tareas
+from loader import CUSTOM_MODULE_PATHS, find_module_file, load_class_from_file
+from lkf_addons.operaciones.app import Tareas as TareasBase
 
-tareas_service = Tareas(settings)
+
+def _tareas_class():
+    """ La clase de Tareas que atiende a la cuenta: la `Tareas` de su `operaciones_service.py` (una
+    subclase de la genérica que declara, por ejemplo, tipos de solicitud con campos propios) y, si la
+    cuenta no trae ese archivo, o no trae la clase, la genérica. """
+    path, _ = find_module_file(CUSTOM_MODULE_PATHS, 'Operaciones', ['operaciones_service.py'])
+    return (load_class_from_file(path, 'Tareas') if path else None) or TareasBase
+
+
+tareas_service = _tareas_class()(settings)
 
 operaciones_bp = Blueprint("operaciones", url_prefix="/operaciones")
 

@@ -72,16 +72,8 @@ class Tareas(Base):
         'closing_photos':        '6b1b95c5a34ac746015a2b1b',
         'comment_event':         '6b1b95c5a34ac746015a2b1c',
         'comment_detail':        '6b1b95c5a34ac746015a2b1d',
-        # Spec 013: campos propios de los tipos de solicitud (la llave es la de EXTRA_FIELDS) y los
-        # archivos con los que se cierra una solicitud.
-        'occurrence_state':      '6b1b95c5a34ac746015a2b1e',
-        'claim':                 '6b1b95c5a34ac746015a2b1f',
-        'affected':              '6b1b95c5a34ac746015a2b20',
-        'origin_state':          '6b1b95c5a34ac746015a2b21',
-        'destination_state':     '6b1b95c5a34ac746015a2b22',
-        'trip_start':            '6b1b95c5a34ac746015a2b23',
-        'trip_end':              '6b1b95c5a34ac746015a2b24',
-        'trip_reason':           '6b1b95c5a34ac746015a2b25',
+        # Spec 013: archivos con los que se cierra una solicitud. Los campos propios de cada tipo
+        # (EXTRA_FIELDS) los declara la cuenta que los usa en su `operaciones_service.py`.
         'closing_files':         '6b1b95c5a34ac746015a2b26',
     }
     # Dentro del bloque Responsable (catálogo empleados).
@@ -139,48 +131,20 @@ class Tareas(Base):
         ('descartada', 'Descartada'),
     ]
     # ---- Tipos de tarea y campos propios (spec operaciones-013) ----
-    # Los 32 estados de México. Es la única lista: el XML de los tres campos de estado sale de ella
-    # y una prueba compara las dos. Lo que se guarda es el nombre del estado.
-    ESTADOS = (
-        'Aguascalientes', 'Baja California', 'Baja California Sur', 'Campeche', 'Chiapas',
-        'Chihuahua', 'Ciudad de México', 'Coahuila', 'Colima', 'Durango', 'Estado de México',
-        'Guanajuato', 'Guerrero', 'Hidalgo', 'Jalisco', 'Michoacán', 'Morelos', 'Nayarit',
-        'Nuevo León', 'Oaxaca', 'Puebla', 'Querétaro', 'Quintana Roo', 'San Luis Potosí',
-        'Sinaloa', 'Sonora', 'Tabasco', 'Tamaulipas', 'Tlaxcala', 'Veracruz', 'Yucatán',
-        'Zacatecas',
-    )
-    STATE_OPTIONS = [(name, name) for name in ESTADOS]
-    TRIP_REASONS = [('trabajo', 'Trabajo'), ('personal', 'Personal'), ('otro', 'Otro')]
-    ANALYSIS_TYPES = ('analisis_zona', 'analisis_carretero')
+    # El mecanismo es genérico y los datos son de cada cuenta: una cuenta que tiene tipos de
+    # solicitud los declara en su `operaciones_service.py` (subclase de Tareas, ver routes.py) con
+    # estos mismos nombres. En lo genérico solo hay tipos sin campos propios.
+    # Opciones de los selects de estado de los campos propios (source 'states'); el valor es el nombre.
+    ESTADOS = ()
+    STATE_OPTIONS = []
     # Juegos de campos propios: qué campos lleva cada uno y en qué orden.
-    FIELDSETS = {
-        'investigation': ('occurrence_state', 'claim', 'affected'),
-        'trip': ('origin_state', 'destination_state', 'trip_start', 'trip_end', 'trip_reason'),
-    }
+    FIELDSETS = {}
     # Campos propios. La llave es la de la API y también el nombre del campo en `fields`. En la
     # forma todos son opcionales: `required` dice qué tipos los exigen. `noun` es como se nombra en
     # un mensaje ("El estado de origen es obligatorio."). `source` dice de dónde saca el front las
     # opciones de un select (`states` es options.states de get_tarea_options). `facet`, si lo trae, es
     # el filtro del buscador que lo busca: los campos con el mismo facet se buscan juntos (cualquiera).
-    EXTRA_FIELDS = {
-        'occurrence_state': {'label': 'Estado de ocurrencia', 'noun': 'El estado de ocurrencia',
-                             'type': 'select', 'options': STATE_OPTIONS, 'source': 'states', 'facet': 'state',
-                             'required': ('investigacion',)},
-        'claim': {'label': 'Siniestro', 'noun': 'El siniestro', 'type': 'text', 'required': ('investigacion',)},
-        'affected': {'label': 'Afectado', 'noun': 'El afectado', 'type': 'text', 'required': ()},
-        'origin_state': {'label': 'Estado origen', 'noun': 'El estado de origen', 'type': 'select',
-                         'options': STATE_OPTIONS, 'source': 'states', 'facet': 'state',
-                         'required': ANALYSIS_TYPES},
-        'destination_state': {'label': 'Estado destino', 'noun': 'El estado de destino', 'type': 'select',
-                              'options': STATE_OPTIONS, 'source': 'states', 'facet': 'state',
-                              'required': ANALYSIS_TYPES},
-        'trip_start': {'label': 'Fecha inicio de viaje', 'noun': 'La fecha de inicio del viaje', 'type': 'date',
-                       'required': ANALYSIS_TYPES},
-        'trip_end': {'label': 'Fecha término de viaje', 'noun': 'La fecha de término del viaje', 'type': 'date',
-                     'required': ANALYSIS_TYPES},
-        'trip_reason': {'label': 'Motivo de viaje', 'noun': 'El motivo del viaje', 'type': 'radio',
-                        'options': TRIP_REASONS, 'required': ANALYSIS_TYPES},
-    }
+    EXTRA_FIELDS = {}
     # Tipos de tarea. request: es una solicitud (permisos del solicitante y cierre con informe).
     # fieldset: su juego de campos propios (FIELDSETS) o None. title: plantilla del título derivado,
     # con las llaves de sus campos y `office` (la ubicación); None si lo escribe quien captura.
@@ -188,14 +152,6 @@ class Tareas(Base):
         'tarea': {'label': 'Tarea', 'request': False, 'fieldset': None, 'title': None},
         'correctiva': {'label': 'Correctiva', 'request': False, 'fieldset': None, 'title': None},
         'preventiva': {'label': 'Preventiva', 'request': False, 'fieldset': None, 'title': None},
-        'investigacion': {'label': 'Investigación', 'request': True, 'fieldset': 'investigation',
-                          'title': 'Investigación · {claim} · {office}'},
-        'otro': {'label': 'Otro', 'request': True, 'fieldset': 'investigation',
-                 'title': 'Solicitud de apoyo · {office}'},
-        'analisis_zona': {'label': 'Análisis de zona', 'request': True, 'fieldset': 'trip',
-                          'title': 'Análisis de zona · {origin_state} → {destination_state}'},
-        'analisis_carretero': {'label': 'Análisis carretero', 'request': True, 'fieldset': 'trip',
-                               'title': 'Análisis carretero · {origin_state} → {destination_state}'},
     }
     # Los tipos que ofrece toda cuenta: los que no son de solicitud. Los de solicitud los habilita
     # cada cuenta en Configuración de Tareas.
@@ -1365,8 +1321,8 @@ class Tareas(Base):
         """ Datos propios de una solicitud (spec 013). `extra` es {llave: valor} como llegó. En un alta
         (`current` es None) se revisa todo el juego del tipo y falta de un obligatorio se rechaza; en una
         edición, solo lo que llegó, contra `current` (lo que la tarea ya tiene). Una llave que no es
-        del juego del tipo se rechaza. Regresa {llave: valor limpio}, con '' si se vació. La Fecha de
-        término del viaje no puede ser anterior a la de inicio. """
+        del juego del tipo se rechaza. Regresa {llave: valor limpio}, con '' si se vació. Las reglas
+        entre campos las pone la cuenta en _check_extra. """
         if extra in (None, ''):
             extra = {}
         if not isinstance(extra, dict):
@@ -1390,10 +1346,12 @@ class Tareas(Base):
                     self._fail(self._required(noun))
             else:
                 clean[key] = self._valid_text(value, noun, required=required)
-        values = {**(current or {}), **clean}
-        if values.get('trip_start') and values.get('trip_end') and values['trip_end'] < values['trip_start']:
-            self._fail('La fecha de término del viaje no puede ser anterior a la de inicio.')
+        self._check_extra({**(current or {}), **clean})
         return clean
+
+    def _check_extra(self, values):
+        """ Reglas entre campos propios (por ejemplo, un rango de fechas). Las pone la cuenta que los
+        declara: en lo genérico no hay. `values` es el dato completo tras el cambio. """
 
     def _derive_title(self, type_, extra, location):
         """ Título de una solicitud: la plantilla de su tipo con sus datos y la oficina. """
@@ -1553,7 +1511,7 @@ class Tareas(Base):
                      specialty='', extra=None):
         """ Alta de una tarea: nace Asignada, con el evento `creada`. Obligatorios: título,
         responsable (con la key de Tareas), ubicación y prioridad.
-        Una solicitud (tipo Investigación, Otro, Análisis de zona o Análisis carretero, spec 013) no
+        Una solicitud (un tipo del registro con request=True, spec 013) no
         lleva título, prioridad ni responsable de quien la captura: el título sale de sus datos y
         la prioridad y el responsable, de "Tipos habilitados" en Configuración de Tareas. Lleva sus
         datos en `extra`, la descripción es obligatoria y la oficina (la ubicación) debe ser de las
