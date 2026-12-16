@@ -3293,6 +3293,21 @@ async def post_remover_contrato_empleado(request: Request):
 
 
 # ---------------------------------------------------------------------------
+# Contratistas · umbral de la IA para aprobar documentos (2612-1867). Script puente: configuracion_sdk.py
+# ---------------------------------------------------------------------------
+@accesos_bp.post("/configuracion/get_umbral_ia")
+async def post_get_umbral_ia(request: Request):
+    response = await asyncio.to_thread(service.get_umbral_ia)
+    return json({"data": response}, status=200)
+
+
+@accesos_bp.post("/configuracion/set_umbral_ia")
+async def post_set_umbral_ia(request: Request):
+    response = await asyncio.to_thread(service.set_umbral_ia, _ocr_payload(request).get("umbral"))
+    return json({"data": response}, status=200)
+
+
+# ---------------------------------------------------------------------------
 # Contratistas · Sesiones (CF-03-B). Script puente: configuracion_sdk.py
 # ---------------------------------------------------------------------------
 @accesos_bp.post("/configuracion/list_sesiones")
