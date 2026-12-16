@@ -125,6 +125,7 @@ async def post_create_user(request: Request):
         phone=p.get('phone', ''), role=p.get('role', ''),
         empleado=p.get('empleado', ''), empleado_nombre=p.get('empleado_nombre', ''),
         timezone=p.get('timezone', ''), language=p.get('language', ''),
+        password=p.get('password', ''),
     )
     return json({"data": response}, status=200)
 
