@@ -574,6 +574,12 @@ class SyncContratosMixin:
         self._sync_en_fondo((self.sync_documento, (str(out.get("id")),), {}))
         return out
 
+    def aprobar_documento_ia_y_avisar(self, documento_id):
+        # Lee sin la fila; guarda y avisa dentro de ella, como las demás syncs.
+        if self.aprobar_documento_ia(documento_id, candado=_SYNC_FILA):
+            with _SYNC_FILA:
+                self.sync_decision_documento(str(documento_id))
+
     def review_documento(self, documento_id, decision, motivo=""):
         out = super().review_documento(documento_id, decision, motivo)
         self._sync_en_fondo((self.sync_decision_documento, (str(documento_id),), {}))
@@ -892,7 +898,8 @@ class SyncContratosMixin:
         mia = next((a for a in ea.get(f["aprobaciones"]) or []
                     if str(a.get(f["aprobacion_cliente_id"]) or "") == cliente_id), None)
         version_nueva = len(x.get(f["versiones"]) or []) > len(ea.get(f["versiones"]) or [])
-        if not mia or version_nueva:
+        pendiente = not mia or version_nueva
+        if pendiente:
             mia = {f["aprobacion_cliente_id"]: cliente_id, f["aprobacion_cliente"]: cliente,
                    f["aprobacion_decision"]: _opt("Pendiente")}
         x[f["aprobaciones"]] = [mia]
@@ -901,7 +908,14 @@ class SyncContratosMixin:
         x[f["estatus"]] = _opt(yo._doc_estatus(x))
         accion = yo.sync_yo_remoto().upsert(yo.DOCUMENTOS_FORM, documento_id, x, "sync_documento")
         yo._doc_recalcular(dueno_id, {cliente_id})
-        return {"documento": documento_id, "accion": accion}
+        revision_ia = bool(pendiente and yo.get_umbral_ia()["umbral"])
+        if revision_ia:
+            # 2612-1867: el cliente relee el archivo con su IA en su propio
+            # hilo (no frena la sync ni toma la fila mientras lee) y, si
+            # aprueba, la decisión regresa al contratista.
+            threading.Thread(target=yo._sync_seguro, args=(yo.aprobar_documento_ia_y_avisar, documento_id),
+                             daemon=True).start()
+        return {"documento": documento_id, "accion": accion, "revision_ia": revision_ia}
 
     def _sync_in_decision_documento(self, yo, relacion_id, p):
         from .contratistas_documentos import DECISIONES
