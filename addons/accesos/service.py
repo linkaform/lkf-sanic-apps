@@ -139,7 +139,9 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
                 },
             f"{self.PASE_ENTRADA_OBJ_ID}":pase,
             f"{self.mf['codigo_qr']}": str(access_pass['_id']),
-            f"{self.mf['fecha_entrada']}":self.today_str(employee.get('timezone', 'America/Monterrey'), date_format='datetime'),
+            # La ficha de Empleados no trae zona horaria: se usa la del usuario
+            #   (antes siempre America/Monterrey). Igual que addons _do_access.
+            f"{self.mf['fecha_entrada']}":self.today_str((employee or {}).get('timezone') or self.user.get('timezone') or 'America/Monterrey', date_format='datetime'),
         }
         vehiculos = data.get('vehiculo',[])
         if vehiculos:
