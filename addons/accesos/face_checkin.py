@@ -46,7 +46,7 @@ ERROR_COOLDOWN_S = 20    # tras un error, para no repetirlo en cada cuadro
 KEY_KIOSKO = 'kiosko_facial'
 KEY_REGISTRO = 'kiosko_facial_registro'
 KEYS_TTL_S = 60          # cache de las keys de menú por usuario (detect corre cada ~0.4 s)
-TOKEN_TTL_S = 60         # vida del token entre identify y registrar_turno
+TOKEN_TTL_S = 90         # vida del token entre identify y registrar_turno (incluye elegir roles)
 MIN_FACE_RATIO = 0.12    # ancho de la cara / ancho de la imagen para registrar
 
 # Token y tolerancia van en el documento de la huella (face_prints) y no en memoria:
@@ -332,7 +332,16 @@ def _subir_foto(service, image_b64, field_key):
         return []
 
 
-def turno(service, doc, location, area, score, frame=None):
+def _roles_de(service, user_id):
+    """Roles configurados del empleado (Configuración de áreas y empleados); [] si falla."""
+    try:
+        return service.get_roles_usuario(user_id) or []
+    except Exception as e:
+        print('[face_checkin] no se pudieron leer los roles:', e)
+        return []
+
+
+def turno(service, doc, location, area, score, frame=None, roles=None):
     """Inicia el turno del empleado en esta caseta o, si ya lo tiene abierto aquí, lo cierra."""
     user_id = _unlist(doc.get('user_id'))
     if not user_id:
@@ -361,9 +370,16 @@ def turno(service, doc, location, area, score, frame=None):
             if not _tiene_caseta(service, location, area, user_id=user_id):
                 return {'accion': 'otra_caseta',
                         'msg': f'No tienes asignada {area}. Inicia turno en una de tus casetas.'}
+            # Solo los roles que el empleado tiene configurados (los manda el kiosko).
+            if roles:
+                permitidos = _roles_de(service, user_id)
+                rechazados = [r for r in roles if not (isinstance(r, str) and r in permitidos)]
+                if rechazados:
+                    print(f'[face_checkin] roles rechazados para user_id {user_id}: {rechazados}')
+                roles = [r for r in roles if r not in rechazados]
             foto = _subir_foto(service, frame, 'fotografia_inicio_turno')
             res = _as_employee(service, user_id, marca, lambda: service.do_checkin(
-                location=location, area=area, employee_list=[], fotografia=foto, roles=[]))
+                location=location, area=area, employee_list=[], fotografia=foto, roles=roles or []))
             accion = 'inicio'
     except Exception as e:
         return {'accion': 'error', 'msg': _error_msg(e)}
@@ -376,7 +392,7 @@ def identify(service, image_b64, location=None, area=None):
     t0 = time.perf_counter()
     # POC: todos los registrados de la cuenta. Después: solo los asignados a la caseta.
     docs = {d['employee_id']: d for d in _coll(service).find(
-        {'employee_id': {'$exists': True}}, {'employee_id': 1, 'name': 1, 'vectors': 1, 'turno_next': 1})}
+        {'employee_id': {'$exists': True}}, {'employee_id': 1, 'name': 1, 'vectors': 1, 'turno_next': 1, 'user_id': 1})}
     candidates = [{'id': k, 'name': d.get('name'), 'vectors': d.get('vectors') or []} for k, d in docs.items()]
     if not candidates:
         raise FaceError('Nadie tiene rostro registrado en esta cuenta')
@@ -396,12 +412,39 @@ def identify(service, image_b64, location=None, area=None):
                 'turno_kiosk': _session_user(service),  # solo este kiosko puede canjear el token
                 # Cuadro del reconocimiento: queda como foto de inicio/cierre del turno.
                 'turno_frame': image_b64}})
-            out['turno'] = {'accion': 'pendiente', 'token': token}
+            out['turno'] = {'accion': 'pendiente', 'token': token,
+                            **_prevista(service, docs[match['id']], location, area)}
     out['total_ms'] = round((time.perf_counter() - t0) * 1000, 1)
     return out
 
 
-def registrar_turno(service, token, location=None, area=None):
+def _prevista(service, doc, location=None, area=None):
+    """
+    Qué le toca al empleado (iniciar o cerrar) y, si es iniciar, sus roles para que el
+    kiosko se los ofrezca antes de registrar el turno. Si no se sabe, no se agrega nada
+    y el kiosko registra directo, como antes.
+    """
+    user_id = _unlist(doc.get('user_id'))
+    if not user_id:
+        return {}
+    try:
+        abierto = _turno_abierto(service, int(user_id))
+    except Exception as e:
+        print('[face_checkin] no se pudo revisar el turno abierto:', e)
+        return {}
+    if abierto:
+        return {'prevista': 'cierre'}
+    # Si no tiene esta caseta, turno() va a contestar otra_caseta: no tiene caso pedir roles.
+    try:
+        if not _tiene_caseta(service, location, area, user_id=int(user_id)):
+            return {'prevista': 'inicio'}
+    except Exception as e:
+        print('[face_checkin] no se pudo revisar la caseta del empleado:', e)
+        return {'prevista': 'inicio'}
+    return {'prevista': 'inicio', 'roles': _roles_de(service, int(user_id))}
+
+
+def registrar_turno(service, token, location=None, area=None, roles=None):
     """Inicia o cierra el turno de quien `identify` reconoció (token de un uso)."""
     token = _texto(token, 'Falta el token de la identificación')
     _validar_caseta(service, location, area)
@@ -419,7 +462,9 @@ def registrar_turno(service, token, location=None, area=None):
         if otro and (otro.get('turno_next') or 0) > now:
             return {'turno': {'accion': 'espera', 'seconds_left': int(otro['turno_next'] - now)}}
         raise FaceError('La identificación expiró, vuelve a colocarte frente a la cámara', 409)
-    res = turno(service, doc, location, area, doc.get('turno_score'), doc.get('turno_frame'))
+    if not isinstance(roles, list):
+        roles = []
+    res = turno(service, doc, location, area, doc.get('turno_score'), doc.get('turno_frame'), roles)
     if res['accion'] in ('error', 'otra_caseta'):
         coll.update_one({'_id': doc['_id']}, {'$set': {'turno_next': time.time() + ERROR_COOLDOWN_S}})
     return {'turno': res}

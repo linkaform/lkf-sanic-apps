@@ -3387,7 +3387,8 @@ async def post_face_identify(request: Request):
 @accesos_bp.post("/face/turno")
 async def post_face_turno(request: Request):
     p = _ocr_payload(request)
-    return await _face_call((face_checkin.KEY_KIOSKO,), face_checkin.registrar_turno, p.get("token"), p.get("location"), p.get("area"))
+    return await _face_call((face_checkin.KEY_KIOSKO,), face_checkin.registrar_turno, p.get("token"), p.get("location"), p.get("area"),
+                            p.get("roles"))
 
 
 @accesos_bp.post("/face/detect")
