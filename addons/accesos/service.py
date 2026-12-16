@@ -9571,7 +9571,8 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
                                 self.incidence_fields['grupo_etario'] :(c.get('grupo_etario') or "").lower().replace(" ","_"),
                                 self.incidence_fields['atencion_medica'] :c.get('atencion_medica',"").lower(),
                                 self.incidence_fields['retenido'] :c.get('retenido',"").lower(),
-                                self.incidence_fields['comentarios'] :c.get('comentarios',"")
+                                self.incidence_fields['comentarios'] :c.get('comentarios',""),
+                                **self._persona_tipo_empresa_answers(c),
                             }
                         )
                     answers.update({self.incidence_fields['personas_involucradas_incidencia']:personas_list})
@@ -10703,6 +10704,11 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
             row['atencion_medica'] = r.get(self.incidence_fields['atencion_medica'],'')
             row['retenido'] = r.get(self.incidence_fields['retenido'],'')
             row['comentarios'] = r.get(self.incidence_fields['comentarios'],'')
+            # Tipo de persona es checkbox en la forma (lista); el front maneja uno solo
+            tipo = r.get(self.incidence_fields['tipo_persona_involucrada']) or []
+            tipo = tipo[0] if isinstance(tipo, list) and tipo else (tipo if isinstance(tipo, str) else '')
+            row['tipo_persona'] = tipo.capitalize().replace("_", " ")
+            row['empresa'] = r.get(self.incidence_fields['empresa_involucrada'],'')
             res.append(row)
         return res
 
@@ -12736,6 +12742,122 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
         filas = [self._rf_fila(rec) for rec in self.cr.aggregate(query)]
         return {'fallas': [f for f in filas if f['fecha']], 'inspecciones': []}
 
+    # ───── Reporte de incidencias (clave10: /reportes/reporte_incidencias) ─────
+    # Regresa una fila por incidencia con fechas y catálogos ya resueltos. Los agrupados,
+    # gráficas y tablas los calcula el front. Formato de cada fila: IncidenciaRaw en clave10
+    # reporte_incidencias/lib/core.ts.
+
+    def _ri_fecha_cierre(self, rec, answers):
+        """Cuándo se cerró y si es aproximada. Las cerradas antes de que existiera el campo
+        "Fecha y hora de cierre" usan su último seguimiento o, sin seguimientos, la última
+        modificación del registro."""
+        fi = self.incidence_fields
+        fecha = self._rc_fecha(answers.get(fi['fecha_cierre']))
+        if fecha:
+            return fecha, False
+        fechas = [self._rc_fecha(s.get(fi['fecha_inicio_seg']))
+                  for s in answers.get(fi['seguimientos_incidencia']) or [] if isinstance(s, dict)]
+        fechas = [f for f in fechas if f]
+        return (max(fechas) if fechas else self._rf_local(rec.get('updated_at'))), True
+
+    def _ri_origen(self, texto):
+        """El campo Origen guarda "Rondín: <recorrido> | <folio>" en las que salen de un
+        rondín; vacío = la capturaron a mano."""
+        clave = self._rc_clave(texto)
+        if clave.startswith('rondin'):
+            return 'Rondín'
+        if clave.startswith('inspeccion'):
+            return 'Inspección'
+        return 'Manual'
+
+    @staticmethod
+    def _ri_monto(value):
+        try:
+            return float(value or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _ri_fila(self, rec):
+        fi = self.incidence_fields
+        a = rec.get('answers') or {}
+        lugar = a.get(fi['area_incidencia_catalog']) or {}
+        tipo = a.get(fi['incidencia_catalog']) or {}
+        reporta = a.get(fi['reporta_incidencia_catalog']) or {}
+        cerrada = self._rc_clave(a.get(fi['estatus'])) == 'cerrado'
+        fecha_cierre, aproximada = self._ri_fecha_cierre(rec, a) if cerrada else (None, False)
+        involucrados = []
+        for p in a.get(fi['personas_involucradas_incidencia']) or []:
+            if not isinstance(p, dict):
+                continue
+            nombre = (p.get(fi['nombre_completo']) or '').strip()
+            if not nombre:
+                continue
+            tipo_p = self._rc_uno(p.get(fi['tipo_persona_involucrada'])) or ''
+            involucrados.append({
+                'nombre': nombre,
+                'tipo': self._rc_clave(tipo_p).capitalize(),
+                'empresa': (p.get(fi['empresa_involucrada']) or '').strip(),
+                'rol': self._rc_clave(p.get(fi['rol'])).capitalize(),
+            })
+        afectaciones = [{
+            'tipo': self._rc_clave(af.get(fi['tipo_afectacion'])).capitalize(),
+            'monto': self._ri_monto(af.get(fi['monto_estimado'])),
+            'estatus': self._rc_clave(af.get(fi['estatus_afectacion'])).replace(' ', '_'),
+        } for af in a.get(fi['afectacion_patrimonial_incidencia']) or [] if isinstance(af, dict)]
+        return {
+            'id': str(rec.get('_id', '')),
+            'folio': rec.get('folio') or '',
+            'fecha': self._rc_fecha(a.get(fi['fecha_hora_incidencia'])) or self._rf_local(rec.get('created_at')),
+            'cerrada': cerrada,
+            'fecha_cierre': fecha_cierre,
+            'fecha_cierre_aproximada': aproximada,
+            'categoria': self._rc_uno(tipo.get(fi['categoria'])) or '',
+            'sub_categoria': self._rc_uno(tipo.get(fi['sub_categoria'])) or '',
+            'incidente': self._rc_uno(tipo.get(fi['incidencia'])) or '',
+            'gravedad': self._rc_clave(a.get(fi['prioridad_incidencia'])),
+            'ubicacion': self._rc_uno(lugar.get(fi['ubicacion_incidencia'])) or '',
+            'area': self._rc_uno(lugar.get(fi['area_incidencia'])) or '',
+            'reporta': self._rc_uno(reporta.get(fi['reporta_incidencia'])) or '',
+            'origen': self._ri_origen(a.get(fi['origen_incidencia'])),
+            'comentario': a.get(fi['comentario_incidencia']) or '',
+            'involucrados': involucrados,
+            'afectaciones': afectaciones,
+            'seguimientos': len(a.get(fi['seguimientos_incidencia']) or []),
+            'tareas': len(a.get(fi['acciones_correctivas_incidencia']) or []),
+            'evidencia': len(self._rf_fotos(a.get(fi['evidencia_incidencia']) or [])),
+        }
+
+    def get_reporte_incidencias(self, locations=None, date_from=None, date_to=None):
+        """Incidencias para el reporte. Con `date_from` incluye también las reportadas antes si
+        seguían abiertas o se cerraron dentro del rango; sin fechas regresa todas."""
+        fi = self.incidence_fields
+        f_fecha = f"answers.{fi['fecha_hora_incidencia']}"
+        f_estatus = f"answers.{fi['estatus']}"
+        match = {
+            "deleted_at": {"$exists": False},
+            "form_id": self.BITACORA_INCIDENCIAS,
+        }
+        if date_to:
+            match[f_fecha] = {"$lte": f"{date_to} 23:59:59"}
+        if date_from:
+            match["$or"] = [
+                {f_fecha: {"$gte": date_from}},
+                {f_estatus: {"$ne": "cerrado"}},
+                {f"answers.{fi['fecha_cierre']}": {"$gte": date_from}},
+                # Cerradas sin fecha de cierre: se modificaron al cerrarse
+                {"updated_at": {"$gte": datetime.strptime(date_from[:10], '%Y-%m-%d')}},
+            ]
+        if locations:
+            match[f"answers.{fi['area_incidencia_catalog']}.{fi['ubicacion_incidencia']}"] = {"$in": locations if isinstance(locations, list) else [locations]}
+
+        query = [
+            {"$match": match},
+            {"$project": {"_id": 1, "folio": 1, "created_at": 1, "updated_at": 1, "answers": 1}},
+            {"$sort": {f_fecha: 1}},
+        ]
+        filas = [self._ri_fila(rec) for rec in self.cr.aggregate(query)]
+        return [f for f in filas if f['fecha']]
+
     # ───── Reporte de accesos (clave10: /reportes/reporte_accesos) ─────
     # Regresa una fila por entrada. Los agrupados, gráficas y tablas los calcula el front.
     # Formato de cada fila: AccesoRaw en clave10 reporte_accesos/lib/core.ts.
@@ -13762,6 +13884,7 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
 
                 'estatus':f"$answers.{self.incidence_fields['estatus']}",
                 'tiempo_transcurrido_cierre':f"$answers.{self.incidence_fields['tiempo_transcurrido_cierre']}",
+                'fecha_cierre':f"$answers.{self.incidence_fields['fecha_cierre']}",
 
                 'nombre_completo_persona_extraviada':f"$answers.{self.incidence_fields['nombre_completo_persona_extraviada']}",
                 'edad':f"$answers.{self.incidence_fields['edad']}",
@@ -15505,7 +15628,8 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
                                 self.incidence_fields['grupo_etario'] :(c.get('grupo_etario') or "").lower().replace(" ","_"),
                                 self.incidence_fields['atencion_medica'] :c.get('atencion_medica',""),
                                 self.incidence_fields['retenido'] :c.get('retenido',""),
-                                self.incidence_fields['comentarios'] :c.get('comentarios',"")
+                                self.incidence_fields['comentarios'] :c.get('comentarios',""),
+                                **self._persona_tipo_empresa_answers(c),
                             }
                         )
                     answers.update({self.incidence_fields['personas_involucradas_incidencia']:personas_list})
@@ -15680,36 +15804,54 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
             return creada if creada.tzinfo else creada.replace(tzinfo=timezone.utc)
         return oid.generation_time
 
+    def _persona_tipo_empresa_answers(self, c):
+        """Tipo de persona y empresa de una persona involucrada. Tipo de persona es checkbox en la
+        forma, así que se guarda como lista aunque el front mande un solo valor."""
+        tipo = c.get('tipo_persona') or ''
+        tipos = tipo if isinstance(tipo, list) else [tipo]
+        tipos = [f"{t}".strip().lower().replace(" ", "_") for t in tipos if f"{t}".strip()]
+        return {
+            self.incidence_fields['tipo_persona_involucrada']: tipos,
+            self.incidence_fields['empresa_involucrada']: (c.get('empresa') or '').strip(),
+        }
+
     def _tiempo_cierre_answers(self, antes, estatus_nuevo):
         """
-        Answers del campo "Tiempo transcurrido al cierre" según el cambio de estatus:
-        - pasa a cerrado (desde otro estatus): tiempo desde la creación del registro.
-        - estaba cerrada y se reabre: se limpia, se recalcula al volver a cerrar.
-        - sigue cerrada (editar una cerrada): se vuelve a mandar el valor que ya
-          tenía, sin recalcular. Así no se pierde aunque el PATCH reemplace las
-          answers completas.
-        - sigue abierta: no se toca.
+        Answers de "Tiempo transcurrido al cierre" y "Fecha y hora de cierre" según el cambio
+        de estatus:
+        - pasa a cerrado (desde otro estatus): fecha de ahora (zona del usuario) y tiempo desde
+          la creación del registro.
+        - estaba cerrada y se reabre: se limpian los dos, se recalculan al volver a cerrar.
+        - sigue cerrada (editar una cerrada): se vuelven a mandar los valores que ya tenía, sin
+          recalcular. Así no se pierden aunque el PATCH reemplace las answers completas.
+        - sigue abierta: no se tocan.
         antes es la incidencia como la regresa get_list_incidences.
         """
         if not antes:
             return {}
         campo = self.incidence_fields['tiempo_transcurrido_cierre']
+        campo_fecha = self.incidence_fields['fecha_cierre']
         norm = lambda e: f"{e or ''}".lower().replace(' ', '_')
         estaba_cerrada = norm(antes.get('estatus')) == 'cerrado'
         # Sin estatus en el payload, el estatus no cambia.
         queda_cerrada = norm(estatus_nuevo) == 'cerrado' if estatus_nuevo else estaba_cerrada
         if not queda_cerrada:
-            return {campo: ''} if estaba_cerrada else {}
+            return {campo: '', campo_fecha: ''} if estaba_cerrada else {}
         if estaba_cerrada:
-            actual = antes.get('tiempo_transcurrido_cierre')
-            return {campo: actual} if actual else {}
+            res = {}
+            for c, k in ((campo, 'tiempo_transcurrido_cierre'), (campo_fecha, 'fecha_cierre')):
+                if antes.get(k):
+                    res[c] = antes.get(k)
+            return res
+        res = {campo_fecha: self.today_str(self.user.get('timezone') or 'America/Monterrey', date_format='datetime')}
         try:
             creada = self._incidencia_creada_en(antes.get('_id'))
         except Exception as e:
             print('tiempo_transcurrido_cierre: no se pudo leer la creación', antes.get('folio'), e)
-            return {}
+            return res
         transcurrido = datetime.now(timezone.utc) - creada
-        return {campo: self._texto_duracion(transcurrido.total_seconds())}
+        res[campo] = self._texto_duracion(transcurrido.total_seconds())
+        return res
 
     def update_incidence(self, data_incidences, folio, conservar_datos=False):
         '''
@@ -15786,7 +15928,8 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
                                 self.incidence_fields['grupo_etario'] :(c.get('grupo_etario') or "").lower().replace(" ","_"),
                                 self.incidence_fields['atencion_medica'] :c.get('atencion_medica',""),
                                 self.incidence_fields['retenido'] :c.get('retenido',""),
-                                self.incidence_fields['comentarios'] :c.get('comentarios',"")
+                                self.incidence_fields['comentarios'] :c.get('comentarios',""),
+                                **self._persona_tipo_empresa_answers(c),
                             }
                         )
                     answers.update({self.incidence_fields['personas_involucradas_incidencia']:personas_list})

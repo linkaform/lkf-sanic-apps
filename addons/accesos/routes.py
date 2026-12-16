@@ -766,6 +766,17 @@ async def post_get_reporte_fallas(request: Request):
     )
     return json({"data": records}, status=200)
 
+@accesos_bp.post("/get_reporte_incidencias")
+async def post_get_reporte_incidencias(request: Request):
+    # Reporte de incidencias de clave10: una fila por incidencia
+    payload = _ocr_payload(request)
+    records = service.get_reporte_incidencias(
+        locations=payload.get("locations") or [],
+        date_from=payload.get("date_from"),
+        date_to=payload.get("date_to"),
+    )
+    return json({"data": records}, status=200)
+
 @accesos_bp.post("/get_reporte_accesos")
 async def post_get_reporte_accesos(request: Request):
     # Reporte de accesos de clave10: una fila por entrada
