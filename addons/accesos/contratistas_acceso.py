@@ -11,6 +11,10 @@ Decisiones de Paco (2026-12-14, demo United Brands):
 - Cuentan los contratos donde esta cuenta es el cliente, vigentes por fechas y
   no Cancelados, Pausados ni Pendientes (sin aceptar por el contratista).
 - Usuario, licencias y rostro quedan fuera.
+- 2612-1864 (Pato, 2026-12-16): si solo faltan documentos, el guardia puede
+  autorizar la entrada con un motivo, bajo su responsabilidad. Veto,
+  suspensión, empleado desactivado y contrato no vigente siempre bloquean. La
+  autorización queda como comentario en la Bitácora de accesos.
 
 Se evalúa en la cuenta donde está la caseta (la del cliente). La entrada y la
 salida quedan en la Bitácora de accesos con `codigo_qr` = id del empleado, así
@@ -22,6 +26,8 @@ from .contratistas_cumplimiento import ESTADOS_MANUALES, NO_PENDIENTE
 TIPO_PASE_EMPLEADO = "Contratista"
 # El QR del empleado lleva este prefijo para que la caseta no lo confunda con un pase.
 QR_PREFIJO_EMPLEADO = "EMP:"
+# Tope del motivo con que el guardia autoriza la entrada (va a la bitácora).
+MOTIVO_MAX = 500
 
 
 def qr_empleado(empleado_id):
@@ -130,21 +136,23 @@ class AccesoContratistasMixin:
         propia_id = self._acc_propia_id()
         if not e.get("empresa") or e["empresa"]["id"] == propia_id:
             return {"es_contratista": False, "permitido": False, "empleado": empleado,
+                    "autorizable": False,
                     "motivos": ["El QR es de un empleado propio: su entrada se registra con el check-in de personal."],
                     "contratos": []}
-        motivos = []
+        # Bloqueantes: el guardia no los puede saltar. Documentos: sí, con motivo.
+        bloqueantes, documentos = [], []
         if e.get("estatus") != "Activo":
-            motivos.append("Empleado desactivado.")
+            bloqueantes.append("Empleado desactivado.")
         if e.get("vetado"):
-            motivos.append(f"Empleado vetado: {e['vetado'].get('motivo') or 'sin motivo'}.")
+            bloqueantes.append(f"Empleado vetado: {e['vetado'].get('motivo') or 'sin motivo'}.")
         suspendido = self.suspension_empleado(e["id"])
         if suspendido:
-            motivos.append(f"Suspendido sin acceso hasta {suspendido}.")
+            bloqueantes.append(f"Suspendido sin acceso hasta {suspendido}.")
         vigentes, pausados = self._acc_contratos(e["id"], propia_id)
         fc = self.ctr_f["contratos_de_servicio"]
         contratos = []
         if not vigentes:
-            motivos.append("Contrato pausado." if pausados else "Sin contrato vigente con esta empresa.")
+            bloqueantes.append("Contrato pausado." if pausados else "Sin contrato vigente con esta empresa.")
         cache = {}
         for c in vigentes:
             pendientes = self._acc_limitantes(c, e["id"], cache)
@@ -153,9 +161,11 @@ class AccesoContratistasMixin:
             for p in pendientes:
                 extra = f" (vigencia {p['vigencia_fin']})" if p.get("vigencia_fin") else \
                     (f" ({p['periodo']})" if p.get("periodo") else "")
-                motivos.append(f"{p['requerimiento']}: {p['estado']}{extra}" + (f" · {folio}" if len(vigentes) > 1 else ""))
-        return {"es_contratista": True, "permitido": not motivos, "motivos": motivos, "empleado": empleado,
-                "contratos": contratos}
+                documentos.append(f"{p['requerimiento']}: {p['estado']}{extra}" + (f" · {folio}" if len(vigentes) > 1 else ""))
+        motivos = bloqueantes + documentos
+        return {"es_contratista": True, "permitido": not motivos, "autorizable": bool(documentos) and not bloqueantes,
+                "motivos": motivos, "motivos_bloqueantes": bloqueantes, "motivos_documentos": documentos,
+                "empleado": empleado, "contratos": contratos}
 
     def buscar_qr_caseta(self, qr):
         """Para la caseta: si el QR es de un empleado, su evaluación y si toca entrada o salida."""
@@ -167,14 +177,28 @@ class AccesoContratistasMixin:
         return {"es_empleado": True, "tipo_movimiento": "Salida" if dentro else "Entrada",
                 **self.empleado_puede_entrar(qr)}
 
-    def acceso_empleado(self, qr, location, area):
-        """Registra la entrada del empleado solo si `empleado_puede_entrar` lo permite."""
+    def acceso_empleado(self, qr, location, area, autorizar=False, motivo_autorizacion=""):
+        """Registra la entrada del empleado si `empleado_puede_entrar` lo permite,
+        o si solo faltan documentos y el guardia la autoriza con un motivo."""
         if not location or not area:
             self._acc_error("Se requiere la ubicación y el área de la caseta.")
         qr = id_de_qr(qr)
         ev = self.empleado_puede_entrar(qr)
+        data = {}
         if not ev["permitido"]:
-            self._acc_error(" ".join(ev["motivos"]), 403)
+            if not autorizar:
+                self._acc_error(" ".join(ev["motivos"]), 403)
+            if not ev.get("autorizable"):
+                self._acc_error(" ".join(ev.get("motivos_bloqueantes") or ev["motivos"]), 403)
+            motivo = str(motivo_autorizacion or "").strip()[:MOTIVO_MAX]
+            if not motivo:
+                self._acc_error("El motivo de la autorización es obligatorio.")
+            # Nombre del catálogo de empleados, igual que "Reporta" en incidencias.
+            usuario = self.user or {}
+            guardia = self._reporta_sesion() or usuario.get("name") or usuario.get("email") or "guardia sin nombre"
+            texto = (f"Autorizado bajo responsabilidad de {guardia}. Motivo: {motivo}. "
+                     f"Pendientes: {'; '.join(ev['motivos_documentos'])}")
+            data["comentario_acceso"] = [{"comentario_pase": texto, "tipo_de_comentario": "entrada"}]
         if self.validate_access_pass_location(str(qr), location):
             self._acc_error("El empleado ya se encuentra dentro de una ubicación.", 409)
         rec = self._acc_empleado(qr)
@@ -187,7 +211,7 @@ class AccesoContratistasMixin:
             "tipo_de_pase": TIPO_PASE_EMPLEADO,
             "foto": a.get(ef["picture"]) or [],
         }
-        res = self._do_access(access_pass, location, area, {}) or {}
+        res = self._do_access(access_pass, location, area, data) or {}
         if res.get("status_code") not in (200, 201, 202):
             self._acc_error(f"No se pudo registrar la entrada en la bitácora: {res.get('json') or res}", 500)
         return res

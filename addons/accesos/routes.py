@@ -3154,7 +3154,10 @@ async def post_buscar_qr_caseta(request: Request):
 @accesos_bp.post("/empleados/acceso_empleado")
 async def post_acceso_empleado(request: Request):
     p = _ocr_payload(request)
-    response = await asyncio.to_thread(service.acceso_empleado, p.get("qr_code"), p.get("location"), p.get("area"))
+    # Por form-data el booleano llega como texto.
+    autorizar = str(p.get("autorizar") or "").strip().lower() in ("1", "true", "si", "sí")
+    response = await asyncio.to_thread(service.acceso_empleado, p.get("qr_code"), p.get("location"), p.get("area"),
+                                       autorizar, p.get("motivo_autorizacion") or "")
     return json({"data": response}, status=200)
 
 
