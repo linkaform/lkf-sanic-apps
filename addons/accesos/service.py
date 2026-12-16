@@ -12643,6 +12643,400 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
             filas.extend(self._rc_filas(rec, catalogo))
         return filas
 
+    # ───── Reporte de fallas (clave10: /reportes/reporte_fallas) ─────
+    # Regresa una fila por falla con sus fechas ya resueltas. Los agrupados, gráficas y tablas
+    # los calcula el front. Formato de cada fila: FallaRaw en clave10 reporte_fallas/lib/core.ts.
+
+    def _rf_local(self, value):
+        """Fecha del sistema (UTC) → 'YYYY-MM-DD HH:MM' en la zona del usuario."""
+        if not isinstance(value, datetime):
+            return None
+        zona = pytz.timezone(self.user.get('timezone') or 'America/Monterrey')
+        if value.tzinfo is None:
+            value = pytz.utc.localize(value)
+        return value.astimezone(zona).strftime('%Y-%m-%d %H:%M')
+
+    def _rf_fecha_solucion(self, rec, answers):
+        """Cuándo se resolvió la falla y si es aproximada. Las que se cerraron antes de que se
+        guardara la fecha de resolución usan su último seguimiento o, sin seguimientos, la
+        última modificación del registro."""
+        ff = self.fallas_fields
+        fecha = self._rc_fecha(answers.get(ff['falla_fecha_hora_solucion']))
+        if fecha:
+            return fecha, False
+        fechas = [self._rc_fecha(s.get(ff['falla_fecha_seguimiento']))
+                  for s in answers.get(ff['falla_grupo_seguimiento']) or [] if isinstance(s, dict)]
+        fechas = [f for f in fechas if f]
+        return (max(fechas) if fechas else self._rf_local(rec.get('updated_at'))), True
+
+    def _rf_fotos(self, value):
+        value = value if isinstance(value, list) else [value]
+        return [v['file_url'] for v in value if isinstance(v, dict) and v.get('file_url')]
+
+    def _rf_fila(self, rec):
+        ff = self.fallas_fields
+        a = rec.get('answers') or {}
+        ubicacion = a.get(ff['falla_ubicacion_catalog']) or {}
+        falla = a.get(ff['falla_catalog']) or {}
+        reporta = a.get(ff['falla_reporta_catalog']) or {}
+        responsable = a.get(ff['falla_responsable_solucionar_catalog']) or {}
+        resuelta = self._rc_clave(self._rc_uno(a.get(ff['falla_estatus']))) == 'resuelto'
+        fecha_solucion, aproximada = self._rf_fecha_solucion(rec, a) if resuelta else (None, False)
+        return {
+            'id': str(rec.get('_id', '')),
+            'folio': rec.get('folio') or '',
+            'fecha': self._rc_fecha(a.get(ff['falla_fecha_hora'])) or self._rf_local(rec.get('created_at')),
+            'resuelta': resuelta,
+            'fecha_solucion': fecha_solucion,
+            'fecha_solucion_aproximada': aproximada,
+            'tipo': self._rc_uno(falla.get(ff['falla'])) or '',
+            'objeto': self._rc_uno(falla.get(ff['falla_subconcepto'])) or '',
+            'ubicacion': self._rc_uno(ubicacion.get(ff['falla_ubicacion'])) or '',
+            'area': self._rc_uno(ubicacion.get(ff['falla_caseta'])) or '',
+            'reporta': self._rc_uno(reporta.get(ff['falla_reporta_nombre'])) or '',
+            'reporta_departamento': self._rc_uno(reporta.get(ff['falla_reporta_departamento'])) or '',
+            'responsable': self._rc_uno(responsable.get(ff['falla_responsable_solucionar_nombre'])) or '',
+            'responsable_departamento': self._rc_uno(responsable.get(ff['falla_responsable_solucionar_documento'])) or '',
+            'comentarios': a.get(ff['falla_comentarios']) or '',
+            'evidencia': self._rf_fotos(a.get(ff['falla_evidencia'])),
+        }
+
+    def get_reporte_fallas(self, locations=None, date_from=None, date_to=None):
+        """Fallas para el reporte. Con `date_from` incluye también las reportadas antes si
+        seguían abiertas o se resolvieron dentro del rango; sin fechas regresa todas.
+
+        La forma no guarda categoría, costo de reparación ni empresa del responsable, y las
+        inspecciones no tienen calificación: no se mandan (`inspecciones` va vacío) y el front
+        pinta su estado sin datos. Cuando existan, se agregan aquí."""
+        ff = self.fallas_fields
+        f_fecha = f"answers.{ff['falla_fecha_hora']}"
+        f_estatus = f"answers.{ff['falla_estatus']}"
+        match = {
+            "deleted_at": {"$exists": False},
+            "form_id": self.BITACORA_FALLAS,
+        }
+        if date_to:
+            match[f_fecha] = {"$lte": f"{date_to} 23:59:59"}
+        if date_from:
+            match["$or"] = [
+                {f_fecha: {"$gte": date_from}},
+                {f_estatus: {"$ne": "resuelto"}},
+                {f"answers.{ff['falla_fecha_hora_solucion']}": {"$gte": date_from}},
+                # Resueltas sin fecha de resolución: se modificaron al cerrarse
+                {"updated_at": {"$gte": datetime.strptime(date_from[:10], '%Y-%m-%d')}},
+            ]
+        if locations:
+            match[f"answers.{ff['falla_ubicacion_catalog']}.{ff['falla_ubicacion']}"] = {"$in": locations if isinstance(locations, list) else [locations]}
+
+        query = [
+            {"$match": match},
+            {"$project": {"_id": 1, "folio": 1, "created_at": 1, "updated_at": 1, "answers": 1}},
+            {"$sort": {f_fecha: 1}},
+        ]
+        filas = [self._rf_fila(rec) for rec in self.cr.aggregate(query)]
+        return {'fallas': [f for f in filas if f['fecha']], 'inspecciones': []}
+
+    # ───── Reporte de accesos (clave10: /reportes/reporte_accesos) ─────
+    # Regresa una fila por entrada. Los agrupados, gráficas y tablas los calcula el front.
+    # Formato de cada fila: AccesoRaw en clave10 reporte_accesos/lib/core.ts.
+
+    def _ra_tipo(self, perfil):
+        """Perfil del pase → V visitante, C contratista, T transportista, E empleado. Cada cuenta
+        nombra sus perfiles a su manera; lo que no se reconoce cuenta como visitante."""
+        clave = self._rc_clave(perfil)
+        if 'contratist' in clave:
+            return 'C'
+        if 'transport' in clave or 'chofer' in clave or 'operador de carga' in clave:
+            return 'T'
+        if 'emplead' in clave or clave.startswith('intern') or 'personal interno' in clave:
+            return 'E'
+        return 'V'
+
+    def _ra_pases(self, ids):
+        """Vigencia, origen y folio de los pases usados, por id."""
+        mf, pf = self.mf, self.pase_entrada_fields
+        validos = [ObjectId(i) for i in ids if ObjectId.is_valid(i)]
+        if not validos:
+            return {}
+        rows = self.cr.aggregate([
+            {'$match': {'_id': {'$in': validos}, 'form_id': self.PASE_ENTRADA, 'deleted_at': {'$exists': False}}},
+            {'$project': {
+                'folio': 1,
+                'desde': f"$answers.{mf['fecha_desde_visita']}",
+                'hasta': f"$answers.{mf['fecha_desde_hasta']}",
+                'origen': f"$answers.{pf['creado_desde']}",
+            }},
+        ])
+        return {str(r['_id']): r for r in rows}
+
+    def _ra_departamentos(self, nombres):
+        """Departamento de cada empleado, por nombre."""
+        emp = self.Employee.EMPLOYEE_OBJ_ID
+        f_nombre, f_depto = f"{emp}.{self.f['worker_name']}", f"{emp}.{self.f['worker_department']}"
+        rows = self.cr.aggregate([
+            {'$match': {
+                'deleted_at': {'$exists': False},
+                'form_id': self.Employee.CONF_AREA_EMPLEADOS,
+                f'answers.{f_nombre}': {'$in': nombres},
+            }},
+            {'$project': {'_id': 0, 'nombre': f'$answers.{f_nombre}', 'depto': f'$answers.{f_depto}'}},
+        ])
+        return {self._rc_uno(r.get('nombre')): self._rc_uno(r.get('depto')) or '' for r in rows}
+
+    def _ra_fila(self, rec, pases):
+        mf, a = self.mf, rec.get('answers') or {}
+        visita = a.get(self.PASE_ENTRADA_OBJ_ID) or {}
+        lugar = a.get(self.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID) or {}
+        pase_id = str(self._rc_uno(a.get(mf['codigo_qr'])) or '')
+        pase = pases.get(pase_id) or {}
+        perfil = self._rc_uno(visita.get(mf['nombre_perfil'])) or ''
+        tipo = self._ra_tipo(perfil)
+
+        anfitrion = {}
+        for item in a.get(self.bitacora_fields['visita_a']) or []:
+            anfitrion = (item or {}).get(self.Employee.CONF_AREA_EMPLEADOS_CAT_OBJ_ID) or {}
+            if anfitrion:
+                break
+
+        vehiculo = next((v for v in a.get(mf['grupo_vehiculos']) or [] if isinstance(v, dict)), None)
+        if vehiculo:
+            modelo = vehiculo.get(self.AF.TIPO_DE_VEHICULO_OBJ_ID) or {}
+            vehiculo = {
+                'tipo': self._rc_uno(modelo.get(mf['tipo_vehiculo'])) or '',
+                'placas': vehiculo.get(mf['placas_vehiculo']) or '',
+                'color': self._rc_uno(vehiculo.get(mf['color_vehiculo'])) or '',
+            }
+        equipo = next((e for e in a.get(mf['grupo_equipos']) or [] if isinstance(e, dict)), None)
+        if equipo:
+            equipo = {
+                'tipo': str(self._rc_uno(equipo.get(mf['tipo_equipo'])) or equipo.get(mf['nombre_articulo']) or '').replace('_', ' ').capitalize(),
+                'color': self._rc_uno(equipo.get(mf['color_articulo'])) or '',
+                'serie': equipo.get(mf['numero_serie']) or '',
+            }
+        origen = pase.get('origen')
+        return {
+            'id': str(rec.get('_id', '')),
+            'folio': rec.get('folio') or '',
+            'origen': 'acceso',
+            'tipo': tipo,
+            'persona': self._rc_uno(visita.get(mf['nombre_visita'])) or '',
+            'perfil': perfil,
+            'empresa': self._rc_uno(visita.get(mf['empresa'])) or '',
+            'departamento': '',
+            'ubicacion': self._rc_uno(lugar.get(mf['ubicacion'])) or '',
+            'caseta': self._rc_uno(lugar.get(mf['nombre_area'])) or '',
+            'entrada': self._rc_fecha(a.get(mf['fecha_entrada'])),
+            'salida': self._rc_fecha(a.get(mf['fecha_salida'])),
+            'area_visitada': self._rc_uno(anfitrion.get(mf['departamento_empleado'])) or '',
+            'persona_visitada': self._rc_uno(anfitrion.get(mf['nombre_empleado'])) or '',
+            'vehiculo': vehiculo if vehiculo and any(vehiculo.values()) else None,
+            'equipo': equipo if equipo and any(equipo.values()) else None,
+            'gafete': self._rc_uno((a.get(self.GAFETES_CAT_OBJ_ID) or {}).get(self.gafetes_fields['gafete_id'])) or '',
+            'pase': pase.get('folio') or '',
+            'pase_id': pase_id,
+            'vigencia_desde': self._rc_fecha(pase.get('desde')),
+            'vigencia_hasta': self._rc_fecha(pase.get('hasta')),
+            # Con pase hecho de antemano (web, app o autorregistro) o capturada en caseta.
+            # None = el pase no guardó de dónde salió.
+            'programada': (origen != 'nueva_visita') if origen else None,
+            'operacion': None,
+            'remolque': '',
+        }
+
+    def _ra_filas_transportistas(self, locations, date_from, date_to):
+        """Las unidades de transportistas tienen su propia bitácora: la entrada es su ingreso y la
+        salida, cuando la visita queda terminada. Las programadas aún no entran."""
+        f, mf = self.bitacora_transportista_fields, self.mf
+        match = self.transportistas_base_match(date_from, date_to, locations)
+        rows = self.cr.aggregate([
+            {'$match': match},
+            {'$project': {'folio': 1, 'updated_at': 1, **{f'answers.{campo}': 1 for campo in [
+                f['estatus'], f['fecha_hora_ingreso'], f['fecha_hora_terminado'], f['num_de_pase'], f['conductor'],
+                f['empresa_transportista'], f['tipo_de_operacion'], f['tipo_de_vehiculo'], f['placas_de_vehiculo'],
+                f['color_vehiculo'], f['grupo_remolques'], f['anden_asignado'], self.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID,
+            ]}}},
+        ])
+        filas = []
+        for rec in rows:
+            a = rec.get('answers') or {}
+            uno = lambda campo: self._rc_uno(a.get(f[campo])) or ''
+            estatus = self._rc_clave(uno('estatus'))
+            if estatus == 'programado' or not uno('fecha_hora_ingreso'):
+                continue
+            lugar = a.get(self.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID) or {}
+            operacion = self._rc_clave(uno('tipo_de_operacion'))
+            es_recoleccion = 'recolec' in operacion or 'embarque' in operacion or operacion == 'carga'
+            remolque = next((r for r in a.get(f['grupo_remolques']) or [] if isinstance(r, dict)), {})
+            vehiculo = {'tipo': uno('tipo_de_vehiculo'), 'placas': uno('placas_de_vehiculo'), 'color': uno('color_vehiculo')}
+            salida = self._rc_fecha(a.get(f['fecha_hora_terminado']))
+            if not salida and estatus == 'terminado':
+                # Terminadas antes de que se guardara la hora: su última modificación
+                salida = self._rf_local(rec.get('updated_at'))
+            filas.append({
+                'id': str(rec.get('_id', '')),
+                'folio': rec.get('folio') or '',
+                'origen': 'transportista',
+                'tipo': 'T',
+                'persona': uno('conductor'),
+                'perfil': 'Conductor',
+                'empresa': uno('empresa_transportista'),
+                'departamento': '',
+                'ubicacion': self._rc_uno(lugar.get(mf['ubicacion'])) or '',
+                'caseta': self._rc_uno(lugar.get(mf['nombre_area'])) or '',
+                'entrada': self._rc_fecha(uno('fecha_hora_ingreso')),
+                'salida': salida,
+                'area_visitada': uno('anden_asignado'),
+                'persona_visitada': '',
+                'vehiculo': vehiculo if any(vehiculo.values()) else None,
+                'equipo': None,
+                'gafete': '',
+                'pase': '',
+                'pase_id': str(uno('num_de_pase')),
+                'vigencia_desde': None,
+                'vigencia_hasta': None,
+                'programada': None,
+                'operacion': ('R' if es_recoleccion else 'E') if operacion else None,
+                'remolque': self._rc_uno(remolque.get(f['tipo_remolque'])) or '',
+            })
+        return filas
+
+    def get_reporte_accesos(self, locations=None, date_from=None, date_to=None):
+        """Entradas del periodo. Incluye personas (bitácora de accesos) y unidades de
+        transportistas. La plataforma no guarda los accesos rechazados en caseta: la lista va
+        vacía y el front pinta su estado sin datos. Cuando existan, se agregan aquí."""
+        mf = self.mf
+        f_entrada = f"answers.{mf['fecha_entrada']}"
+        match = {'deleted_at': {'$exists': False}, 'form_id': self.BITACORA_ACCESOS}
+        rango = {}
+        if date_from:
+            rango['$gte'] = date_from
+        if date_to:
+            rango['$lte'] = f'{date_to[:10]} 23:59:59'
+        if rango:
+            match[f_entrada] = rango
+        if locations:
+            match[f"answers.{self.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID}.{mf['ubicacion']}"] = {'$in': locations if isinstance(locations, list) else [locations]}
+        visita = self.PASE_ENTRADA_OBJ_ID
+        campos = [
+            f"{visita}.{mf['nombre_visita']}", f"{visita}.{mf['nombre_perfil']}", f"{visita}.{mf['empresa']}",
+            self.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID, self.GAFETES_CAT_OBJ_ID, mf['codigo_qr'], mf['fecha_entrada'],
+            mf['fecha_salida'], mf['grupo_vehiculos'], mf['grupo_equipos'], self.bitacora_fields['visita_a'],
+        ]
+        registros = list(self.cr.aggregate([
+            {'$match': match},
+            {'$project': {'folio': 1, **{f'answers.{c}': 1 for c in campos}}},
+            {'$sort': {f_entrada: 1}},
+        ], allowDiskUse=True))
+        pases = self._ra_pases({str(self._rc_uno((r.get('answers') or {}).get(mf['codigo_qr'])) or '') for r in registros})
+        filas = [self._ra_fila(rec, pases) for rec in registros]
+
+        empleados = sorted({f['persona'] for f in filas if f['tipo'] == 'E' and f['persona']})
+        if empleados:
+            deptos = self._ra_departamentos(empleados)
+            for fila in filas:
+                if fila['tipo'] == 'E':
+                    fila['departamento'] = deptos.get(fila['persona'], '')
+
+        unidades = self._ra_filas_transportistas(locations, date_from, date_to)
+        # Un transportista que además pasó su QR en caseta ya viene en su bitácora: no se cuenta doble
+        con_unidad = {(u['pase_id'], (u['entrada'] or '')[:10]) for u in unidades if u['pase_id']}
+        filas = [f for f in filas if (f['pase_id'], (f['entrada'] or '')[:10]) not in con_unidad] + unidades
+        return {'accesos': [f for f in filas if f['entrada']], 'rechazados': []}
+
+    def _ra_acceso(self, record_id):
+        rec = self.cr.find_one({
+            '_id': ObjectId(record_id) if ObjectId.is_valid(str(record_id)) else None,
+            'form_id': self.BITACORA_ACCESOS,
+            'deleted_at': {'$exists': False},
+        }, {'folio': 1, 'answers': 1})
+        if not rec:
+            self.LKFException({'title': 'Registro no encontrado', 'msg': 'El registro de acceso no existe.', 'status_code': 404})
+        return rec
+
+    def get_reporte_acceso_detalle(self, record_id):
+        """Lo que pide el panel de un acceso: fotos del pase y correcciones hechas. No va en la
+        lista porque las ligas de las fotos la harían mucho más pesada."""
+        a = self._ra_acceso(record_id).get('answers') or {}
+        visita = a.get(self.PASE_ENTRADA_OBJ_ID) or {}
+        comentarios = [c.get(self.bitacora_fields['comentario']) or '' for c in a.get(self.bitacora_fields['grupo_comentario']) or [] if isinstance(c, dict)]
+        return {
+            'foto': self._rf_fotos(visita.get(self.mf['foto'])),
+            'identificacion': self._rf_fotos(visita.get(self.mf['identificacion'])),
+            'correcciones': [c[len(self.RA_CORRECCION):] for c in reversed(comentarios) if c.startswith(self.RA_CORRECCION)],
+            'puede_corregir': self.es_rol_administrativo(),
+        }
+
+    RA_CORRECCION = 'Corrección: '
+
+    def corregir_acceso(self, record_id, accion, motivo, entrada=None, salida=None):
+        """Corrige la hora de entrada o salida de un acceso, o justifica el tiempo excedido. Solo
+        administradores. El cambio queda como comentario del registro (quién, cuándo, antes y
+        después). `entrada` y `salida`: 'AAAA-MM-DD HH:MM'."""
+        def rechaza(msg, status=400):
+            self.LKFException({'title': 'No se guardó el cambio', 'msg': msg, 'status_code': status})
+
+        if not self.es_rol_administrativo():
+            rechaza('Solo un administrador puede corregir accesos.', 403)
+        motivo = str(motivo or '').strip()
+        if not motivo:
+            rechaza('Escribe el motivo del cambio.')
+        usa = {'fix': (True, True), 'in': (True, False), 'out': (False, True), 'so': (False, True), 'jus': (False, False)}.get(accion)
+        if not usa:
+            rechaza('La acción no es válida.')
+
+        mf = self.mf
+        answers = self._ra_acceso(record_id).get('answers') or {}
+        formato = '%Y-%m-%d %H:%M'
+        ahora = datetime.now(pytz.timezone(self.user.get('timezone') or 'America/Monterrey')).replace(tzinfo=None)
+
+        def fecha(valor, nombre):
+            try:
+                valor = datetime.strptime(str(valor)[:16], formato)
+            except ValueError:
+                rechaza(f'La hora de {nombre} no es válida.')
+            if valor > ahora:
+                rechaza('La hora no puede ser posterior a la hora actual.')
+            return valor
+
+        antes_in, antes_out = self._rc_fecha(answers.get(mf['fecha_entrada'])), self._rc_fecha(answers.get(mf['fecha_salida']))
+        cambios = {}
+        if usa[0] or usa[1]:
+            f_in = fecha(entrada if usa[0] else antes_in, 'entrada')
+            f_out = None
+            if usa[1] and (salida or accion != 'fix'):
+                f_out = fecha(salida, 'salida')
+            elif antes_out:
+                f_out = datetime.strptime(antes_out, formato)
+            if f_out and f_out <= f_in:
+                rechaza('La salida debe ser después de la entrada.')
+            if usa[0]:
+                cambios[mf['fecha_entrada']] = f_in.strftime('%Y-%m-%d %H:%M:%S')
+            if f_out:
+                minutos = int((f_out - f_in).total_seconds() // 60)
+                cambios[mf['duracion']] = f'{minutos // 60:02d}:{minutos % 60:02d}:00'
+                if usa[1]:
+                    cambios[mf['fecha_salida']] = f_out.strftime('%Y-%m-%d %H:%M:%S')
+                    cambios[mf['tipo_registro']] = 'salida'
+                    if not antes_out:
+                        caseta = self._rc_uno((answers.get(self.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID) or {}).get(mf['nombre_area']))
+                        cambios[self.AREAS_DE_LAS_UBICACIONES_SALIDA_OBJ_ID] = {mf['nombre_area_salida']: caseta or ''}
+            hora = lambda v: v.strftime('%H:%M') if v else 'sin salida'
+            previo = f"{(antes_in or '')[11:] or '---'} – {(antes_out or '')[11:] or 'sin salida'}"
+            detalle = f'{previo} → {hora(f_in)} – {hora(f_out)}'
+        else:
+            detalle = 'Tiempo excedido justificado'
+
+        autor = self.user.get('name') or self.user.get('username') or 'Administrador'
+        texto = f"{detalle} · {motivo} · {autor}, {ahora.strftime('%y-%m-%d %H:%M')}"
+        cambios[self.bitacora_fields['grupo_comentario']] = {-1: {
+            self.bitacora_fields['comentario']: self.RA_CORRECCION + texto,
+            self.bitacora_fields['tipo_comentario']: 'caseta',
+        }}
+        res = self.lkf_api.patch_multi_record(answers=cambios, form_id=self.BITACORA_ACCESOS, record_id=[str(record_id)])
+        if res.get('status_code') not in (200, 201, 202):
+            rechaza('LinkaForm no guardó el cambio. Intenta de nuevo.', 502)
+        return {'correccion': texto}
+
     def _rc_catalogo(self):
         """Plazo y costo actuales de cada equipo en el catálogo, por nombre:
         {'plazo': {nombre: horas}, 'costo': {nombre: costo}}. Son el respaldo de los préstamos

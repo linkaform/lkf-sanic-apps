@@ -755,6 +755,46 @@ async def post_get_reporte_concesionados(request: Request):
     )
     return json({"data": records}, status=200)
 
+@accesos_bp.post("/get_reporte_fallas")
+async def post_get_reporte_fallas(request: Request):
+    # Reporte de fallas de clave10: una fila por falla
+    payload = _ocr_payload(request)
+    records = service.get_reporte_fallas(
+        locations=payload.get("locations") or [],
+        date_from=payload.get("date_from"),
+        date_to=payload.get("date_to"),
+    )
+    return json({"data": records}, status=200)
+
+@accesos_bp.post("/get_reporte_accesos")
+async def post_get_reporte_accesos(request: Request):
+    # Reporte de accesos de clave10: una fila por entrada
+    payload = _ocr_payload(request)
+    records = service.get_reporte_accesos(
+        locations=payload.get("locations") or [],
+        date_from=payload.get("date_from"),
+        date_to=payload.get("date_to"),
+    )
+    return json({"data": records}, status=200)
+
+@accesos_bp.post("/get_reporte_acceso_detalle")
+async def post_get_reporte_acceso_detalle(request: Request):
+    payload = _ocr_payload(request)
+    return json({"data": service.get_reporte_acceso_detalle(payload.get("record_id"))}, status=200)
+
+@accesos_bp.post("/corregir_acceso")
+async def post_corregir_acceso(request: Request):
+    # Solo administradores; el servicio valida el rol
+    payload = _ocr_payload(request)
+    res = service.corregir_acceso(
+        record_id=payload.get("record_id"),
+        accion=payload.get("accion"),
+        motivo=payload.get("motivo"),
+        entrada=payload.get("entrada"),
+        salida=payload.get("salida"),
+    )
+    return json({"data": res}, status=200)
+
 @accesos_bp.post("/update_article")
 async def post_update_article(request: Request):
     payload = _ocr_payload(request)
