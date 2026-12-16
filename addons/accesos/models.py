@@ -887,6 +887,9 @@ class AccesosModel(Base):
             'placas': '684c3eaa04aaab135d7dfbb3',
             'prioridad_incidencia':'66ec69144a27bb6151a0255c',
             'puesto':'68d6efb0a209c0144d6c3761',
+            # En el grupo de personas involucradas (tipo_persona de abajo es el rol, por historia)
+            'tipo_persona_involucrada': '6b2311af9506194210dc4638',
+            'empresa_involucrada': '6b2311af9506194210dc4639',
             'reporta_incidencia': '62c5ff407febce07043024dd',
             'reporta_incidencia_catalog': f"{self.Employee.CONF_AREA_EMPLEADOS_CAT_OBJ_ID}",
             # Usuario que atiende la incidencia (2612-1774); sus subcampos son los de mf.
@@ -906,6 +909,8 @@ class AccesosModel(Base):
             # Tiempo de la creación del registro al cierre (estatus "cerrado"). Lo
             # calcula el back al cerrar; el de arriba es el de cada seguimiento.
             'tiempo_transcurrido_cierre': '6af388f675107b73a9f74d06',
+            # Fecha y hora en que pasó a cerrado; la llena el back junto con el tiempo de arriba.
+            'fecha_cierre': '6b22ec08bdaea3ab82520759',
             'tipo': '684c3eaa04aaab135d7dfbb2',
             #Campos en grupo repetitivo afectacion patrimonial:
             'tipo_afectacion': '688a9d52c1ce871f545b3b98',
