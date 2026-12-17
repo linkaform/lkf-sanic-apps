@@ -19441,6 +19441,24 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
                 f['orden_de_compra']:       embarque.get('no_orden_compra', ''),
             })
 
+        # Datos del chofer: los edita el detalle web (2612-1872) y los llena la
+        # IA. Solo se escriben las llaves que vienen, para no vaciar las demás.
+        conductor = data.get('conductor') or {}
+        for key, field in (('nombre', 'conductor'), ('celular', 'telefono_conductor'), ('no_licencia', 'num_licencia')):
+            if key in conductor:
+                answers[f[field]] = conductor.get(key) or ''
+
+        if 'linea' in data:
+            answers[f['empresa_transportista']] = data.get('linea') or ''
+
+        # Ubicación + área (mismo catálogo que escribe create_visit_transportista).
+        # Cambiarla mueve la visita de caseta y de configuración de inspecciones.
+        if 'ubicacion' in data or 'area' in data:
+            answers[self.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID] = {
+                self.mf['ubicacion']: data.get('ubicacion') or '',
+                self.mf['nombre_area']: data.get('area') or '',
+            }
+
         # contenedores y remolques van al mismo grupo
         remolques    = data.get('remolques', []) or []
         contenedores = data.get('contenedores', []) or []
