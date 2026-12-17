@@ -20,7 +20,7 @@ Se evalúa en la cuenta donde está la caseta (la del cliente). La entrada y la
 salida quedan en la Bitácora de accesos con `codigo_qr` = id del empleado, así
 que `do_out` y el último movimiento funcionan igual que con un pase.
 """
-from .contratistas_contratos import _fecha, label, opt
+from .contratistas_contratos import CLASES_EQUIPO, _fecha, _int, label, opt
 from .contratistas_cumplimiento import ESTADOS_MANUALES, NO_PENDIENTE
 
 TIPO_PASE_EMPLEADO = "Contratista"
@@ -156,8 +156,14 @@ class AccesoContratistasMixin:
         cache = {}
         for c in vigentes:
             pendientes = self._acc_limitantes(c, e["id"], cache)
-            folio = (c.get("answers") or {}).get(fc["folio"]) or ""
-            contratos.append({"id": str(c["_id"]), "folio": folio, "pendientes": pendientes})
+            ca = c.get("answers") or {}
+            folio = ca.get(fc["folio"]) or ""
+            # 2612-1869: vigencia y equipos del contrato para la pantalla de caseta.
+            equipos = [{"id": str(x.get(fc["equipo_id"]) or ""), "nombre": x.get(fc["equipo"]) or "",
+                        "clase": label(CLASES_EQUIPO, x.get(fc["equipo_clase"])) or "Equipo", "cantidad": _int(x.get(fc["equipo_cantidad"]), 1)}
+                       for x in ca.get(fc["equipos"]) or []]
+            contratos.append({"id": str(c["_id"]), "folio": folio, "pendientes": pendientes,
+                              "fin": ca.get(fc["fin"]) or None, "equipos": equipos})
             for p in pendientes:
                 extra = f" (vigencia {p['vigencia_fin']})" if p.get("vigencia_fin") else \
                     (f" ({p['periodo']})" if p.get("periodo") else "")
@@ -172,10 +178,40 @@ class AccesoContratistasMixin:
         qr = id_de_qr(qr)
         if not self._acc_empleado(qr):
             return {"es_empleado": False}
-        moves = self.get_list_last_user_move(str(qr), limit=1)
+        moves = self.get_list_last_user_move(str(qr), limit=5) or []
         dentro = bool(moves) and moves[0].get("status_visita") == "entrada"
-        return {"es_empleado": True, "tipo_movimiento": "Salida" if dentro else "Entrada",
-                **self.empleado_puede_entrar(qr)}
+        out = {"es_empleado": True, "tipo_movimiento": "Salida" if dentro else "Entrada",
+               **self.empleado_puede_entrar(qr)}
+        # 2612-1869: lo que muestra la caseta junto al estatus, como con los visitantes.
+        out["ultimos_accesos"] = self._acc_ultimos_accesos(moves)
+        out["documentos"] = self._acc_documentos_caseta(qr) if out.get("es_contratista") else []
+        return out
+
+    @staticmethod
+    def _acc_ultimos_accesos(moves):
+        return [{"folio": m.get("folio") or "", "entrada": m.get("checkin_date") or None,
+                 "salida": m.get("checkout_date") or None, "duracion": m.get("duration") or None,
+                 "estatus": m.get("status_visita") or ""} for m in moves]
+
+    def _acc_documentos_caseta(self, empleado_id):
+        if not getattr(self, "DOCUMENTOS_FORM", None):
+            return []
+        # Dato de apoyo: si falla (p. ej. sin empresa propia), la caseta sigue sin él.
+        try:
+            docs = self.list_documentos(empleado_id=str(empleado_id), limit=50).get("items") or []
+        except Exception as e:  # noqa: BLE001
+            print(f"[caseta] documentos del empleado {empleado_id}: {e}")
+            return []
+        # Uno por requerimiento, el más reciente (vienen por updated_at descendente).
+        out, vistos = [], set()
+        for d in docs:
+            req = (d.get("requerimiento") or {}).get("id") or d["id"]
+            if req in vistos:
+                continue
+            vistos.add(req)
+            out.append({"id": d["id"], "nombre": (d.get("requerimiento") or {}).get("nombre") or d.get("nombre") or "",
+                        "estatus": d.get("estatus") or "", "vigencia_fin": d.get("vigencia_fin")})
+        return out
 
     def acceso_empleado(self, qr, location, area, autorizar=False, motivo_autorizacion=""):
         """Registra la entrada del empleado si `empleado_puede_entrar` lo permite,
