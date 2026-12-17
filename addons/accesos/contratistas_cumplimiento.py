@@ -14,7 +14,8 @@ requerimientos").
 - Los requerimientos asignados a la relación generan filas con contrato vacío.
 - Los homologados en el mapeo del contrato (ME-13) cuentan como de sus servicios.
 - Periodos: único / por vigencia = una fila "unico"; por periodo = los
-  periodos del año en curso dentro de la vigencia del sujeto.
+  periodos del año en curso dentro de la vigencia del sujeto (o los de su
+  primer año, si el contrato empieza en un año futuro).
 - Sincroniza por diferencia: crea lo nuevo, actualiza lo que cambió y borra
   lo que ya no aplica (renglón o empleado quitado, contrato cancelado).
 - Recalcula los % y el estatus del contrato, y el % de la relación.
@@ -28,7 +29,8 @@ ESTADOS = ["Por transcurrir", "En plazo", "Por subir", "Por revisar", "Cumplido"
            "Vencido", "En ceros", "No aplica"]
 ESTADOS_MANUALES = ["No aplica", "Cumplido", "Rechazado", "Vencido"]
 CUMPLE = ("Cumplido", "En ceros")
-NO_APLICABLE = ("No aplica", "Por transcurrir", "En plazo")
+# "En plazo" (sin documento, aún no vence) sí cuenta: ya se pide y no está entregado.
+NO_APLICABLE = ("No aplica", "Por transcurrir")
 # No bloquean el contrato aunque el requerimiento sea limitante.
 NO_PENDIENTE = ("Cumplido", "En ceros", "No aplica", "Por transcurrir")
 DECISIONES = ["Pendiente", "Aprobado", "Rechazado"]
@@ -89,10 +91,19 @@ def periodos(req, anio, desde, hasta):
 
 
 def porcentaje(estados):
+    """% de filas que cumplen. None si no hay nada que aplique: el front muestra
+    "Sin requerimientos" en vez de un 100% que no dice nada."""
     aplicables = [e for e in estados if e not in NO_APLICABLE]
     if not aplicables:
-        return 100
+        return None
     return round(sum(1 for e in aplicables if e in CUMPLE) * 100 / len(aplicables))
+
+
+def con_pct(answers, pcts):
+    """answers con los campos nuevos (los % y, en la sync, el estatus). Uno que
+    llega None se quita: patch_record reemplaza las answers completas, así que
+    quitar la llave es dejar el campo vacío."""
+    return {k: v for k, v in {**answers, **pcts}.items() if not (k in pcts and v is None)}
 
 
 class CumplimientoMixin:
@@ -195,10 +206,12 @@ class CumplimientoMixin:
         a = rec.get("answers") or {}
         if a.get(fc["estatus_manual"]) == opt("Cancelado"):
             return []
-        anio = self._ctr_hoy().year
         ini, fin = _fecha(a.get(fc["inicio"])), _fecha(a.get(fc["fin"]))
         if not ini or not fin:
             return []
+        # Un contrato que empieza en un año futuro pide desde ya los periodos
+        # de su primer año (salen Por transcurrir / En plazo).
+        anio = max(self._ctr_hoy().year, ini.year)
         y0, y1 = date(anio, 1, 1), date(anio, 12, 31)
         base = {
             "relacion": {"id": str(a.get(fc["relacion_id"]) or ""), "nombre": a.get(fc["relacion"]) or ""},
@@ -399,10 +412,10 @@ class CumplimientoMixin:
             fc["cumplimiento_periodicos_pct"]: porcentaje([est(r) for r in rows if not unico(r)]),
         }
         antes = label(ESTATUS, a.get(fc["estatus"]))
-        a2 = {**a, **nuevos}
+        a2 = con_pct(a, nuevos)
         despues = self.ctr_calcular_estatus(a2, str(contrato_id))
         a2[fc["estatus"]] = opt(despues)
-        if any(a.get(k) != v for k, v in a2.items()):
+        if a.get(fc["estatus"]) != a2[fc["estatus"]] or any(a.get(k) != v for k, v in nuevos.items()):
             self._ctr_patch(self.CONTRATOS_FORM, str(contrato_id), a2, "motor_cumplimiento")
             if antes != despues:
                 self._ctr_evento(str(contrato_id), a.get(fc["folio"]) or "", "Estatus",
@@ -433,7 +446,7 @@ class CumplimientoMixin:
         pct = porcentaje([label(ESTADOS_MANUALES, (r.get("answers") or {}).get(fcu["estado_manual"]))
                           or label(ESTADOS, (r.get("answers") or {}).get(fcu["estado"])) or "En plazo" for r in rows])
         if a.get(fr["cumplimiento_pct"]) != pct:
-            self._ctr_patch(self.RELACIONES_FORM, str(relacion_id), {**a, fr["cumplimiento_pct"]: pct},
+            self._ctr_patch(self.RELACIONES_FORM, str(relacion_id), con_pct(a, {fr["cumplimiento_pct"]: pct}),
                             "motor_cumplimiento")
         res.pop("estados", None)
         res.update({"relacion": str(relacion_id), "cumplimiento_pct": pct})

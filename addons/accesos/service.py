@@ -57,6 +57,7 @@ print('--------------- ACCESOS APP --------------------')
 from .models import AccesosModel
 from lkf_addons.tools.OcrMixin import OcrMixin
 from lkf_addons.tools.FacetSearchMixin import FacetSearchMixin
+from . import transportistas_ia
 from .contratistas_contratos import ContratosMixin
 from .contratistas_relaciones import RelacionesMixin
 from .contratistas_cumplimiento import CumplimientoMixin
@@ -75,10 +76,11 @@ from .contratistas_sanciones import SancionesMixin
 from .contratistas_mapeo import MapeoMixin
 from .contratistas_sync import SyncContratosMixin
 from .contratistas_conexiones import ConexionesMixin
+from .contratistas_acceso import AccesoContratistasMixin
 
 
 # class Accesos(Employee, Location, Vehiculo, base.LKF_Base):
-class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, CumplimientoDocumentalMixin, SesionesMixin, EmpresaMixin, EmpleadosMixin, RecursosMixin, RequerimientosMixin, DocumentosMixin, RegistroMixin, DocumentosIAMixin, CumplimientoMixin, RelacionesMixin, ContratosMixin, FacetSearchMixin, OcrMixin, AccesosModel):
+class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, CumplimientoDocumentalMixin, SesionesMixin, EmpresaMixin, EmpleadosMixin, RecursosMixin, RequerimientosMixin, DocumentosMixin, RegistroMixin, DocumentosIAMixin, CumplimientoMixin, RelacionesMixin, ContratosMixin, FacetSearchMixin, OcrMixin, AccesosModel):
 
     def __init__(self, settings, folio_solicitud=None, sys_argv=None, use_api=False, **kwargs):
         #--Variables
@@ -137,7 +139,9 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
                 },
             f"{self.PASE_ENTRADA_OBJ_ID}":pase,
             f"{self.mf['codigo_qr']}": str(access_pass['_id']),
-            f"{self.mf['fecha_entrada']}":self.today_str(employee.get('timezone', 'America/Monterrey'), date_format='datetime'),
+            # La ficha de Empleados no trae zona horaria: se usa la del usuario
+            #   (antes siempre America/Monterrey). Igual que addons _do_access.
+            f"{self.mf['fecha_entrada']}":self.today_str((employee or {}).get('timezone') or self.user.get('timezone') or 'America/Monterrey', date_format='datetime'),
         }
         vehiculos = data.get('vehiculo',[])
         if vehiculos:
@@ -9543,7 +9547,8 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
                                 self.incidence_fields['grupo_etario'] :(c.get('grupo_etario') or "").lower().replace(" ","_"),
                                 self.incidence_fields['atencion_medica'] :c.get('atencion_medica',"").lower(),
                                 self.incidence_fields['retenido'] :c.get('retenido',"").lower(),
-                                self.incidence_fields['comentarios'] :c.get('comentarios',"")
+                                self.incidence_fields['comentarios'] :c.get('comentarios',""),
+                                **self._persona_tipo_empresa_answers(c),
                             }
                         )
                     answers.update({self.incidence_fields['personas_involucradas_incidencia']:personas_list})
@@ -10675,6 +10680,11 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
             row['atencion_medica'] = r.get(self.incidence_fields['atencion_medica'],'')
             row['retenido'] = r.get(self.incidence_fields['retenido'],'')
             row['comentarios'] = r.get(self.incidence_fields['comentarios'],'')
+            # Tipo de persona es checkbox en la forma (lista); el front maneja uno solo
+            tipo = r.get(self.incidence_fields['tipo_persona_involucrada']) or []
+            tipo = tipo[0] if isinstance(tipo, list) and tipo else (tipo if isinstance(tipo, str) else '')
+            row['tipo_persona'] = tipo.capitalize().replace("_", " ")
+            row['empresa'] = r.get(self.incidence_fields['empresa_involucrada'],'')
             res.append(row)
         return res
 
@@ -10701,6 +10711,13 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
         valor = self._valor_opcion(estatus) or 'abierta'
         return self.ESTATUS_TAREA_ANTERIOR.get(valor, valor)
 
+    def _archivos_tarea(self, archivos):
+        """ Evidencia (fotos) o documentos de una tarea: solo los que traen liga. """
+        return [
+            {'file_name': a.get('file_name', ''), 'file_url': a['file_url']}
+            for a in (archivos or []) if isinstance(a, dict) and a.get('file_url')
+        ]
+
     def _answers_acciones_correctivas(self, acciones):
         grupo = []
         for c in acciones or []:
@@ -10713,6 +10730,8 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
                 self.incidence_fields['tipo_responsable_accion_correctiva']: self._valor_opcion(c.get('responsable_tipo') or 'empleado'),
                 self.incidence_fields['responsable_accion_correctiva']: c.get('responsable', ''),
                 self.incidence_fields['estatus_accion_correctiva']: self._estatus_tarea(c.get('estatus')),
+                self.incidence_fields['evidencia_accion_correctiva']: self._archivos_tarea(c.get('evidencia')),
+                self.incidence_fields['documento_accion_correctiva']: self._archivos_tarea(c.get('documento')),
             })
         return grupo
 
@@ -10728,6 +10747,8 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
                 'responsable_tipo': etiquetas_responsable.get(r.get(self.incidence_fields['tipo_responsable_accion_correctiva'], ''), 'Empleado'),
                 'responsable': r.get(self.incidence_fields['responsable_accion_correctiva'], ''),
                 'estatus': estatus.replace('_', ' ').capitalize(),
+                'evidencia': self._archivos_tarea(r.get(self.incidence_fields['evidencia_accion_correctiva'])),
+                'documento': self._archivos_tarea(r.get(self.incidence_fields['documento_accion_correctiva'])),
             })
         return res
 
@@ -12604,6 +12625,516 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
             filas.extend(self._rc_filas(rec, catalogo))
         return filas
 
+    # ───── Reporte de fallas (clave10: /reportes/reporte_fallas) ─────
+    # Regresa una fila por falla con sus fechas ya resueltas. Los agrupados, gráficas y tablas
+    # los calcula el front. Formato de cada fila: FallaRaw en clave10 reporte_fallas/lib/core.ts.
+
+    def _rf_local(self, value):
+        """Fecha del sistema (UTC) → 'YYYY-MM-DD HH:MM' en la zona del usuario."""
+        if not isinstance(value, datetime):
+            return None
+        zona = pytz.timezone(self.user.get('timezone') or 'America/Monterrey')
+        if value.tzinfo is None:
+            value = pytz.utc.localize(value)
+        return value.astimezone(zona).strftime('%Y-%m-%d %H:%M')
+
+    def _rf_fecha_solucion(self, rec, answers):
+        """Cuándo se resolvió la falla y si es aproximada. Las que se cerraron antes de que se
+        guardara la fecha de resolución usan su último seguimiento o, sin seguimientos, la
+        última modificación del registro."""
+        ff = self.fallas_fields
+        fecha = self._rc_fecha(answers.get(ff['falla_fecha_hora_solucion']))
+        if fecha:
+            return fecha, False
+        fechas = [self._rc_fecha(s.get(ff['falla_fecha_seguimiento']))
+                  for s in answers.get(ff['falla_grupo_seguimiento']) or [] if isinstance(s, dict)]
+        fechas = [f for f in fechas if f]
+        return (max(fechas) if fechas else self._rf_local(rec.get('updated_at'))), True
+
+    def _rf_fotos(self, value):
+        value = value if isinstance(value, list) else [value]
+        return [v['file_url'] for v in value if isinstance(v, dict) and v.get('file_url')]
+
+    def _rf_fila(self, rec):
+        ff = self.fallas_fields
+        a = rec.get('answers') or {}
+        ubicacion = a.get(ff['falla_ubicacion_catalog']) or {}
+        falla = a.get(ff['falla_catalog']) or {}
+        reporta = a.get(ff['falla_reporta_catalog']) or {}
+        responsable = a.get(ff['falla_responsable_solucionar_catalog']) or {}
+        resuelta = self._rc_clave(self._rc_uno(a.get(ff['falla_estatus']))) == 'resuelto'
+        fecha_solucion, aproximada = self._rf_fecha_solucion(rec, a) if resuelta else (None, False)
+        return {
+            'id': str(rec.get('_id', '')),
+            'folio': rec.get('folio') or '',
+            'fecha': self._rc_fecha(a.get(ff['falla_fecha_hora'])) or self._rf_local(rec.get('created_at')),
+            'resuelta': resuelta,
+            'fecha_solucion': fecha_solucion,
+            'fecha_solucion_aproximada': aproximada,
+            'tipo': self._rc_uno(falla.get(ff['falla'])) or '',
+            'objeto': self._rc_uno(falla.get(ff['falla_subconcepto'])) or '',
+            'ubicacion': self._rc_uno(ubicacion.get(ff['falla_ubicacion'])) or '',
+            'area': self._rc_uno(ubicacion.get(ff['falla_caseta'])) or '',
+            'reporta': self._rc_uno(reporta.get(ff['falla_reporta_nombre'])) or '',
+            'reporta_departamento': self._rc_uno(reporta.get(ff['falla_reporta_departamento'])) or '',
+            'responsable': self._rc_uno(responsable.get(ff['falla_responsable_solucionar_nombre'])) or '',
+            'responsable_departamento': self._rc_uno(responsable.get(ff['falla_responsable_solucionar_documento'])) or '',
+            'comentarios': a.get(ff['falla_comentarios']) or '',
+            'evidencia': self._rf_fotos(a.get(ff['falla_evidencia'])),
+        }
+
+    def get_reporte_fallas(self, locations=None, date_from=None, date_to=None):
+        """Fallas para el reporte. Con `date_from` incluye también las reportadas antes si
+        seguían abiertas o se resolvieron dentro del rango; sin fechas regresa todas.
+
+        La forma no guarda categoría, costo de reparación ni empresa del responsable, y las
+        inspecciones no tienen calificación: no se mandan (`inspecciones` va vacío) y el front
+        pinta su estado sin datos. Cuando existan, se agregan aquí."""
+        ff = self.fallas_fields
+        f_fecha = f"answers.{ff['falla_fecha_hora']}"
+        f_estatus = f"answers.{ff['falla_estatus']}"
+        match = {
+            "deleted_at": {"$exists": False},
+            "form_id": self.BITACORA_FALLAS,
+        }
+        if date_to:
+            match[f_fecha] = {"$lte": f"{date_to} 23:59:59"}
+        if date_from:
+            match["$or"] = [
+                {f_fecha: {"$gte": date_from}},
+                {f_estatus: {"$ne": "resuelto"}},
+                {f"answers.{ff['falla_fecha_hora_solucion']}": {"$gte": date_from}},
+                # Resueltas sin fecha de resolución: se modificaron al cerrarse
+                {"updated_at": {"$gte": datetime.strptime(date_from[:10], '%Y-%m-%d')}},
+            ]
+        if locations:
+            match[f"answers.{ff['falla_ubicacion_catalog']}.{ff['falla_ubicacion']}"] = {"$in": locations if isinstance(locations, list) else [locations]}
+
+        query = [
+            {"$match": match},
+            {"$project": {"_id": 1, "folio": 1, "created_at": 1, "updated_at": 1, "answers": 1}},
+            {"$sort": {f_fecha: 1}},
+        ]
+        filas = [self._rf_fila(rec) for rec in self.cr.aggregate(query)]
+        return {'fallas': [f for f in filas if f['fecha']], 'inspecciones': []}
+
+    # ───── Reporte de incidencias (clave10: /reportes/reporte_incidencias) ─────
+    # Regresa una fila por incidencia con fechas y catálogos ya resueltos. Los agrupados,
+    # gráficas y tablas los calcula el front. Formato de cada fila: IncidenciaRaw en clave10
+    # reporte_incidencias/lib/core.ts.
+
+    def _ri_fecha_cierre(self, rec, answers):
+        """Cuándo se cerró y si es aproximada. Las cerradas antes de que existiera el campo
+        "Fecha y hora de cierre" usan su último seguimiento o, sin seguimientos, la última
+        modificación del registro."""
+        fi = self.incidence_fields
+        fecha = self._rc_fecha(answers.get(fi['fecha_cierre']))
+        if fecha:
+            return fecha, False
+        fechas = [self._rc_fecha(s.get(fi['fecha_inicio_seg']))
+                  for s in answers.get(fi['seguimientos_incidencia']) or [] if isinstance(s, dict)]
+        fechas = [f for f in fechas if f]
+        return (max(fechas) if fechas else self._rf_local(rec.get('updated_at'))), True
+
+    def _ri_origen(self, texto):
+        """El campo Origen guarda "Rondín: <recorrido> | <folio>" en las que salen de un
+        rondín; vacío = la capturaron a mano."""
+        clave = self._rc_clave(texto)
+        if clave.startswith('rondin'):
+            return 'Rondín'
+        if clave.startswith('inspeccion'):
+            return 'Inspección'
+        return 'Manual'
+
+    @staticmethod
+    def _ri_monto(value):
+        try:
+            return float(value or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _ri_fila(self, rec):
+        fi = self.incidence_fields
+        a = rec.get('answers') or {}
+        lugar = a.get(fi['area_incidencia_catalog']) or {}
+        tipo = a.get(fi['incidencia_catalog']) or {}
+        reporta = a.get(fi['reporta_incidencia_catalog']) or {}
+        cerrada = self._rc_clave(a.get(fi['estatus'])) == 'cerrado'
+        fecha_cierre, aproximada = self._ri_fecha_cierre(rec, a) if cerrada else (None, False)
+        involucrados = []
+        for p in a.get(fi['personas_involucradas_incidencia']) or []:
+            if not isinstance(p, dict):
+                continue
+            nombre = (p.get(fi['nombre_completo']) or '').strip()
+            if not nombre:
+                continue
+            tipo_p = self._rc_uno(p.get(fi['tipo_persona_involucrada'])) or ''
+            involucrados.append({
+                'nombre': nombre,
+                'tipo': self._rc_clave(tipo_p).capitalize(),
+                'empresa': (p.get(fi['empresa_involucrada']) or '').strip(),
+                'rol': self._rc_clave(p.get(fi['rol'])).capitalize(),
+            })
+        afectaciones = [{
+            'tipo': self._rc_clave(af.get(fi['tipo_afectacion'])).capitalize(),
+            'monto': self._ri_monto(af.get(fi['monto_estimado'])),
+            'estatus': self._rc_clave(af.get(fi['estatus_afectacion'])).replace(' ', '_'),
+        } for af in a.get(fi['afectacion_patrimonial_incidencia']) or [] if isinstance(af, dict)]
+        return {
+            'id': str(rec.get('_id', '')),
+            'folio': rec.get('folio') or '',
+            'fecha': self._rc_fecha(a.get(fi['fecha_hora_incidencia'])) or self._rf_local(rec.get('created_at')),
+            'cerrada': cerrada,
+            'fecha_cierre': fecha_cierre,
+            'fecha_cierre_aproximada': aproximada,
+            'categoria': self._rc_uno(tipo.get(fi['categoria'])) or '',
+            'sub_categoria': self._rc_uno(tipo.get(fi['sub_categoria'])) or '',
+            'incidente': self._rc_uno(tipo.get(fi['incidencia'])) or '',
+            'gravedad': self._rc_clave(a.get(fi['prioridad_incidencia'])),
+            'ubicacion': self._rc_uno(lugar.get(fi['ubicacion_incidencia'])) or '',
+            'area': self._rc_uno(lugar.get(fi['area_incidencia'])) or '',
+            'reporta': self._rc_uno(reporta.get(fi['reporta_incidencia'])) or '',
+            'origen': self._ri_origen(a.get(fi['origen_incidencia'])),
+            'comentario': a.get(fi['comentario_incidencia']) or '',
+            'involucrados': involucrados,
+            'afectaciones': afectaciones,
+            'seguimientos': len(a.get(fi['seguimientos_incidencia']) or []),
+            'tareas': len(a.get(fi['acciones_correctivas_incidencia']) or []),
+            'evidencia': len(self._rf_fotos(a.get(fi['evidencia_incidencia']) or [])),
+        }
+
+    def get_reporte_incidencias(self, locations=None, date_from=None, date_to=None):
+        """Incidencias para el reporte. Con `date_from` incluye también las reportadas antes si
+        seguían abiertas o se cerraron dentro del rango; sin fechas regresa todas."""
+        fi = self.incidence_fields
+        f_fecha = f"answers.{fi['fecha_hora_incidencia']}"
+        f_estatus = f"answers.{fi['estatus']}"
+        match = {
+            "deleted_at": {"$exists": False},
+            "form_id": self.BITACORA_INCIDENCIAS,
+        }
+        if date_to:
+            match[f_fecha] = {"$lte": f"{date_to} 23:59:59"}
+        if date_from:
+            match["$or"] = [
+                {f_fecha: {"$gte": date_from}},
+                {f_estatus: {"$ne": "cerrado"}},
+                {f"answers.{fi['fecha_cierre']}": {"$gte": date_from}},
+                # Cerradas sin fecha de cierre: se modificaron al cerrarse
+                {"updated_at": {"$gte": datetime.strptime(date_from[:10], '%Y-%m-%d')}},
+            ]
+        if locations:
+            match[f"answers.{fi['area_incidencia_catalog']}.{fi['ubicacion_incidencia']}"] = {"$in": locations if isinstance(locations, list) else [locations]}
+
+        query = [
+            {"$match": match},
+            {"$project": {"_id": 1, "folio": 1, "created_at": 1, "updated_at": 1, "answers": 1}},
+            {"$sort": {f_fecha: 1}},
+        ]
+        filas = [self._ri_fila(rec) for rec in self.cr.aggregate(query)]
+        return [f for f in filas if f['fecha']]
+
+    # ───── Reporte de accesos (clave10: /reportes/reporte_accesos) ─────
+    # Regresa una fila por entrada. Los agrupados, gráficas y tablas los calcula el front.
+    # Formato de cada fila: AccesoRaw en clave10 reporte_accesos/lib/core.ts.
+
+    def _ra_tipo(self, perfil):
+        """Perfil del pase → V visitante, C contratista, T transportista, E empleado. Cada cuenta
+        nombra sus perfiles a su manera; lo que no se reconoce cuenta como visitante."""
+        clave = self._rc_clave(perfil)
+        if 'contratist' in clave:
+            return 'C'
+        if 'transport' in clave or 'chofer' in clave or 'operador de carga' in clave:
+            return 'T'
+        if 'emplead' in clave or clave.startswith('intern') or 'personal interno' in clave:
+            return 'E'
+        return 'V'
+
+    def _ra_pases(self, ids):
+        """Vigencia, origen y folio de los pases usados, por id."""
+        mf, pf = self.mf, self.pase_entrada_fields
+        validos = [ObjectId(i) for i in ids if ObjectId.is_valid(i)]
+        if not validos:
+            return {}
+        rows = self.cr.aggregate([
+            {'$match': {'_id': {'$in': validos}, 'form_id': self.PASE_ENTRADA, 'deleted_at': {'$exists': False}}},
+            {'$project': {
+                'folio': 1,
+                'desde': f"$answers.{mf['fecha_desde_visita']}",
+                'hasta': f"$answers.{mf['fecha_desde_hasta']}",
+                'origen': f"$answers.{pf['creado_desde']}",
+            }},
+        ])
+        return {str(r['_id']): r for r in rows}
+
+    def _ra_departamentos(self, nombres):
+        """Departamento de cada empleado, por nombre."""
+        emp = self.Employee.EMPLOYEE_OBJ_ID
+        f_nombre, f_depto = f"{emp}.{self.f['worker_name']}", f"{emp}.{self.f['worker_department']}"
+        rows = self.cr.aggregate([
+            {'$match': {
+                'deleted_at': {'$exists': False},
+                'form_id': self.Employee.CONF_AREA_EMPLEADOS,
+                f'answers.{f_nombre}': {'$in': nombres},
+            }},
+            {'$project': {'_id': 0, 'nombre': f'$answers.{f_nombre}', 'depto': f'$answers.{f_depto}'}},
+        ])
+        return {self._rc_uno(r.get('nombre')): self._rc_uno(r.get('depto')) or '' for r in rows}
+
+    def _ra_fila(self, rec, pases):
+        mf, a = self.mf, rec.get('answers') or {}
+        visita = a.get(self.PASE_ENTRADA_OBJ_ID) or {}
+        lugar = a.get(self.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID) or {}
+        pase_id = str(self._rc_uno(a.get(mf['codigo_qr'])) or '')
+        pase = pases.get(pase_id) or {}
+        perfil = self._rc_uno(visita.get(mf['nombre_perfil'])) or ''
+        tipo = self._ra_tipo(perfil)
+
+        anfitrion = {}
+        for item in a.get(self.bitacora_fields['visita_a']) or []:
+            anfitrion = (item or {}).get(self.Employee.CONF_AREA_EMPLEADOS_CAT_OBJ_ID) or {}
+            if anfitrion:
+                break
+
+        vehiculo = next((v for v in a.get(mf['grupo_vehiculos']) or [] if isinstance(v, dict)), None)
+        if vehiculo:
+            modelo = vehiculo.get(self.AF.TIPO_DE_VEHICULO_OBJ_ID) or {}
+            vehiculo = {
+                'tipo': self._rc_uno(modelo.get(mf['tipo_vehiculo'])) or '',
+                'placas': vehiculo.get(mf['placas_vehiculo']) or '',
+                'color': self._rc_uno(vehiculo.get(mf['color_vehiculo'])) or '',
+            }
+        equipo = next((e for e in a.get(mf['grupo_equipos']) or [] if isinstance(e, dict)), None)
+        if equipo:
+            equipo = {
+                'tipo': str(self._rc_uno(equipo.get(mf['tipo_equipo'])) or equipo.get(mf['nombre_articulo']) or '').replace('_', ' ').capitalize(),
+                'color': self._rc_uno(equipo.get(mf['color_articulo'])) or '',
+                'serie': equipo.get(mf['numero_serie']) or '',
+            }
+        origen = pase.get('origen')
+        return {
+            'id': str(rec.get('_id', '')),
+            'folio': rec.get('folio') or '',
+            'origen': 'acceso',
+            'tipo': tipo,
+            'persona': self._rc_uno(visita.get(mf['nombre_visita'])) or '',
+            'perfil': perfil,
+            'empresa': self._rc_uno(visita.get(mf['empresa'])) or '',
+            'departamento': '',
+            'ubicacion': self._rc_uno(lugar.get(mf['ubicacion'])) or '',
+            'caseta': self._rc_uno(lugar.get(mf['nombre_area'])) or '',
+            'entrada': self._rc_fecha(a.get(mf['fecha_entrada'])),
+            'salida': self._rc_fecha(a.get(mf['fecha_salida'])),
+            'area_visitada': self._rc_uno(anfitrion.get(mf['departamento_empleado'])) or '',
+            'persona_visitada': self._rc_uno(anfitrion.get(mf['nombre_empleado'])) or '',
+            'vehiculo': vehiculo if vehiculo and any(vehiculo.values()) else None,
+            'equipo': equipo if equipo and any(equipo.values()) else None,
+            'gafete': self._rc_uno((a.get(self.GAFETES_CAT_OBJ_ID) or {}).get(self.gafetes_fields['gafete_id'])) or '',
+            'pase': pase.get('folio') or '',
+            'pase_id': pase_id,
+            'vigencia_desde': self._rc_fecha(pase.get('desde')),
+            'vigencia_hasta': self._rc_fecha(pase.get('hasta')),
+            # Con pase hecho de antemano (web, app o autorregistro) o capturada en caseta.
+            # None = el pase no guardó de dónde salió.
+            'programada': (origen != 'nueva_visita') if origen else None,
+            'operacion': None,
+            'remolque': '',
+        }
+
+    def _ra_filas_transportistas(self, locations, date_from, date_to):
+        """Las unidades de transportistas tienen su propia bitácora: la entrada es su ingreso y la
+        salida, cuando la visita queda terminada. Las programadas aún no entran."""
+        f, mf = self.bitacora_transportista_fields, self.mf
+        match = self.transportistas_base_match(date_from, date_to, locations)
+        rows = self.cr.aggregate([
+            {'$match': match},
+            {'$project': {'folio': 1, 'updated_at': 1, **{f'answers.{campo}': 1 for campo in [
+                f['estatus'], f['fecha_hora_ingreso'], f['fecha_hora_terminado'], f['num_de_pase'], f['conductor'],
+                f['empresa_transportista'], f['tipo_de_operacion'], f['tipo_de_vehiculo'], f['placas_de_vehiculo'],
+                f['color_vehiculo'], f['grupo_remolques'], f['anden_asignado'], self.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID,
+            ]}}},
+        ])
+        filas = []
+        for rec in rows:
+            a = rec.get('answers') or {}
+            uno = lambda campo: self._rc_uno(a.get(f[campo])) or ''
+            estatus = self._rc_clave(uno('estatus'))
+            if estatus == 'programado' or not uno('fecha_hora_ingreso'):
+                continue
+            lugar = a.get(self.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID) or {}
+            operacion = self._rc_clave(uno('tipo_de_operacion'))
+            es_recoleccion = 'recolec' in operacion or 'embarque' in operacion or operacion == 'carga'
+            remolque = next((r for r in a.get(f['grupo_remolques']) or [] if isinstance(r, dict)), {})
+            vehiculo = {'tipo': uno('tipo_de_vehiculo'), 'placas': uno('placas_de_vehiculo'), 'color': uno('color_vehiculo')}
+            salida = self._rc_fecha(a.get(f['fecha_hora_terminado']))
+            if not salida and estatus == 'terminado':
+                # Terminadas antes de que se guardara la hora: su última modificación
+                salida = self._rf_local(rec.get('updated_at'))
+            filas.append({
+                'id': str(rec.get('_id', '')),
+                'folio': rec.get('folio') or '',
+                'origen': 'transportista',
+                'tipo': 'T',
+                'persona': uno('conductor'),
+                'perfil': 'Conductor',
+                'empresa': uno('empresa_transportista'),
+                'departamento': '',
+                'ubicacion': self._rc_uno(lugar.get(mf['ubicacion'])) or '',
+                'caseta': self._rc_uno(lugar.get(mf['nombre_area'])) or '',
+                'entrada': self._rc_fecha(uno('fecha_hora_ingreso')),
+                'salida': salida,
+                'area_visitada': uno('anden_asignado'),
+                'persona_visitada': '',
+                'vehiculo': vehiculo if any(vehiculo.values()) else None,
+                'equipo': None,
+                'gafete': '',
+                'pase': '',
+                'pase_id': str(uno('num_de_pase')),
+                'vigencia_desde': None,
+                'vigencia_hasta': None,
+                'programada': None,
+                'operacion': ('R' if es_recoleccion else 'E') if operacion else None,
+                'remolque': self._rc_uno(remolque.get(f['tipo_remolque'])) or '',
+            })
+        return filas
+
+    def get_reporte_accesos(self, locations=None, date_from=None, date_to=None):
+        """Entradas del periodo. Incluye personas (bitácora de accesos) y unidades de
+        transportistas. La plataforma no guarda los accesos rechazados en caseta: la lista va
+        vacía y el front pinta su estado sin datos. Cuando existan, se agregan aquí."""
+        mf = self.mf
+        f_entrada = f"answers.{mf['fecha_entrada']}"
+        match = {'deleted_at': {'$exists': False}, 'form_id': self.BITACORA_ACCESOS}
+        rango = {}
+        if date_from:
+            rango['$gte'] = date_from
+        if date_to:
+            rango['$lte'] = f'{date_to[:10]} 23:59:59'
+        if rango:
+            match[f_entrada] = rango
+        if locations:
+            match[f"answers.{self.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID}.{mf['ubicacion']}"] = {'$in': locations if isinstance(locations, list) else [locations]}
+        visita = self.PASE_ENTRADA_OBJ_ID
+        campos = [
+            f"{visita}.{mf['nombre_visita']}", f"{visita}.{mf['nombre_perfil']}", f"{visita}.{mf['empresa']}",
+            self.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID, self.GAFETES_CAT_OBJ_ID, mf['codigo_qr'], mf['fecha_entrada'],
+            mf['fecha_salida'], mf['grupo_vehiculos'], mf['grupo_equipos'], self.bitacora_fields['visita_a'],
+        ]
+        registros = list(self.cr.aggregate([
+            {'$match': match},
+            {'$project': {'folio': 1, **{f'answers.{c}': 1 for c in campos}}},
+            {'$sort': {f_entrada: 1}},
+        ], allowDiskUse=True))
+        pases = self._ra_pases({str(self._rc_uno((r.get('answers') or {}).get(mf['codigo_qr'])) or '') for r in registros})
+        filas = [self._ra_fila(rec, pases) for rec in registros]
+
+        empleados = sorted({f['persona'] for f in filas if f['tipo'] == 'E' and f['persona']})
+        if empleados:
+            deptos = self._ra_departamentos(empleados)
+            for fila in filas:
+                if fila['tipo'] == 'E':
+                    fila['departamento'] = deptos.get(fila['persona'], '')
+
+        unidades = self._ra_filas_transportistas(locations, date_from, date_to)
+        # Un transportista que además pasó su QR en caseta ya viene en su bitácora: no se cuenta doble
+        con_unidad = {(u['pase_id'], (u['entrada'] or '')[:10]) for u in unidades if u['pase_id']}
+        filas = [f for f in filas if (f['pase_id'], (f['entrada'] or '')[:10]) not in con_unidad] + unidades
+        return {'accesos': [f for f in filas if f['entrada']], 'rechazados': []}
+
+    def _ra_acceso(self, record_id):
+        rec = self.cr.find_one({
+            '_id': ObjectId(record_id) if ObjectId.is_valid(str(record_id)) else None,
+            'form_id': self.BITACORA_ACCESOS,
+            'deleted_at': {'$exists': False},
+        }, {'folio': 1, 'answers': 1})
+        if not rec:
+            self.LKFException({'title': 'Registro no encontrado', 'msg': 'El registro de acceso no existe.', 'status_code': 404})
+        return rec
+
+    def get_reporte_acceso_detalle(self, record_id):
+        """Lo que pide el panel de un acceso: fotos del pase y correcciones hechas. No va en la
+        lista porque las ligas de las fotos la harían mucho más pesada."""
+        a = self._ra_acceso(record_id).get('answers') or {}
+        visita = a.get(self.PASE_ENTRADA_OBJ_ID) or {}
+        comentarios = [c.get(self.bitacora_fields['comentario']) or '' for c in a.get(self.bitacora_fields['grupo_comentario']) or [] if isinstance(c, dict)]
+        return {
+            'foto': self._rf_fotos(visita.get(self.mf['foto'])),
+            'identificacion': self._rf_fotos(visita.get(self.mf['identificacion'])),
+            'correcciones': [c[len(self.RA_CORRECCION):] for c in reversed(comentarios) if c.startswith(self.RA_CORRECCION)],
+            'puede_corregir': self.es_rol_administrativo(),
+        }
+
+    RA_CORRECCION = 'Corrección: '
+
+    def corregir_acceso(self, record_id, accion, motivo, entrada=None, salida=None):
+        """Corrige la hora de entrada o salida de un acceso, o justifica el tiempo excedido. Solo
+        administradores. El cambio queda como comentario del registro (quién, cuándo, antes y
+        después). `entrada` y `salida`: 'AAAA-MM-DD HH:MM'."""
+        def rechaza(msg, status=400):
+            self.LKFException({'title': 'No se guardó el cambio', 'msg': msg, 'status_code': status})
+
+        if not self.es_rol_administrativo():
+            rechaza('Solo un administrador puede corregir accesos.', 403)
+        motivo = str(motivo or '').strip()
+        if not motivo:
+            rechaza('Escribe el motivo del cambio.')
+        usa = {'fix': (True, True), 'in': (True, False), 'out': (False, True), 'so': (False, True), 'jus': (False, False)}.get(accion)
+        if not usa:
+            rechaza('La acción no es válida.')
+
+        mf = self.mf
+        answers = self._ra_acceso(record_id).get('answers') or {}
+        formato = '%Y-%m-%d %H:%M'
+        ahora = datetime.now(pytz.timezone(self.user.get('timezone') or 'America/Monterrey')).replace(tzinfo=None)
+
+        def fecha(valor, nombre):
+            try:
+                valor = datetime.strptime(str(valor)[:16], formato)
+            except ValueError:
+                rechaza(f'La hora de {nombre} no es válida.')
+            if valor > ahora:
+                rechaza('La hora no puede ser posterior a la hora actual.')
+            return valor
+
+        antes_in, antes_out = self._rc_fecha(answers.get(mf['fecha_entrada'])), self._rc_fecha(answers.get(mf['fecha_salida']))
+        cambios = {}
+        if usa[0] or usa[1]:
+            f_in = fecha(entrada if usa[0] else antes_in, 'entrada')
+            f_out = None
+            if usa[1] and (salida or accion != 'fix'):
+                f_out = fecha(salida, 'salida')
+            elif antes_out:
+                f_out = datetime.strptime(antes_out, formato)
+            if f_out and f_out <= f_in:
+                rechaza('La salida debe ser después de la entrada.')
+            if usa[0]:
+                cambios[mf['fecha_entrada']] = f_in.strftime('%Y-%m-%d %H:%M:%S')
+            if f_out:
+                minutos = int((f_out - f_in).total_seconds() // 60)
+                cambios[mf['duracion']] = f'{minutos // 60:02d}:{minutos % 60:02d}:00'
+                if usa[1]:
+                    cambios[mf['fecha_salida']] = f_out.strftime('%Y-%m-%d %H:%M:%S')
+                    cambios[mf['tipo_registro']] = 'salida'
+                    if not antes_out:
+                        caseta = self._rc_uno((answers.get(self.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID) or {}).get(mf['nombre_area']))
+                        cambios[self.AREAS_DE_LAS_UBICACIONES_SALIDA_OBJ_ID] = {mf['nombre_area_salida']: caseta or ''}
+            hora = lambda v: v.strftime('%H:%M') if v else 'sin salida'
+            previo = f"{(antes_in or '')[11:] or '---'} – {(antes_out or '')[11:] or 'sin salida'}"
+            detalle = f'{previo} → {hora(f_in)} – {hora(f_out)}'
+        else:
+            detalle = 'Tiempo excedido justificado'
+
+        autor = self.user.get('name') or self.user.get('username') or 'Administrador'
+        texto = f"{detalle} · {motivo} · {autor}, {ahora.strftime('%y-%m-%d %H:%M')}"
+        cambios[self.bitacora_fields['grupo_comentario']] = {-1: {
+            self.bitacora_fields['comentario']: self.RA_CORRECCION + texto,
+            self.bitacora_fields['tipo_comentario']: 'caseta',
+        }}
+        res = self.lkf_api.patch_multi_record(answers=cambios, form_id=self.BITACORA_ACCESOS, record_id=[str(record_id)])
+        if res.get('status_code') not in (200, 201, 202):
+            rechaza('LinkaForm no guardó el cambio. Intenta de nuevo.', 502)
+        return {'correccion': texto}
+
     def _rc_catalogo(self):
         """Plazo y costo actuales de cada equipo en el catálogo, por nombre:
         {'plazo': {nombre: horas}, 'costo': {nombre: costo}}. Son el respaldo de los préstamos
@@ -13329,6 +13860,7 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
 
                 'estatus':f"$answers.{self.incidence_fields['estatus']}",
                 'tiempo_transcurrido_cierre':f"$answers.{self.incidence_fields['tiempo_transcurrido_cierre']}",
+                'fecha_cierre':f"$answers.{self.incidence_fields['fecha_cierre']}",
 
                 'nombre_completo_persona_extraviada':f"$answers.{self.incidence_fields['nombre_completo_persona_extraviada']}",
                 'edad':f"$answers.{self.incidence_fields['edad']}",
@@ -15072,7 +15604,8 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
                                 self.incidence_fields['grupo_etario'] :(c.get('grupo_etario') or "").lower().replace(" ","_"),
                                 self.incidence_fields['atencion_medica'] :c.get('atencion_medica',""),
                                 self.incidence_fields['retenido'] :c.get('retenido',""),
-                                self.incidence_fields['comentarios'] :c.get('comentarios',"")
+                                self.incidence_fields['comentarios'] :c.get('comentarios',""),
+                                **self._persona_tipo_empresa_answers(c),
                             }
                         )
                     answers.update({self.incidence_fields['personas_involucradas_incidencia']:personas_list})
@@ -15247,36 +15780,54 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
             return creada if creada.tzinfo else creada.replace(tzinfo=timezone.utc)
         return oid.generation_time
 
+    def _persona_tipo_empresa_answers(self, c):
+        """Tipo de persona y empresa de una persona involucrada. Tipo de persona es checkbox en la
+        forma, así que se guarda como lista aunque el front mande un solo valor."""
+        tipo = c.get('tipo_persona') or ''
+        tipos = tipo if isinstance(tipo, list) else [tipo]
+        tipos = [f"{t}".strip().lower().replace(" ", "_") for t in tipos if f"{t}".strip()]
+        return {
+            self.incidence_fields['tipo_persona_involucrada']: tipos,
+            self.incidence_fields['empresa_involucrada']: (c.get('empresa') or '').strip(),
+        }
+
     def _tiempo_cierre_answers(self, antes, estatus_nuevo):
         """
-        Answers del campo "Tiempo transcurrido al cierre" según el cambio de estatus:
-        - pasa a cerrado (desde otro estatus): tiempo desde la creación del registro.
-        - estaba cerrada y se reabre: se limpia, se recalcula al volver a cerrar.
-        - sigue cerrada (editar una cerrada): se vuelve a mandar el valor que ya
-          tenía, sin recalcular. Así no se pierde aunque el PATCH reemplace las
-          answers completas.
-        - sigue abierta: no se toca.
+        Answers de "Tiempo transcurrido al cierre" y "Fecha y hora de cierre" según el cambio
+        de estatus:
+        - pasa a cerrado (desde otro estatus): fecha de ahora (zona del usuario) y tiempo desde
+          la creación del registro.
+        - estaba cerrada y se reabre: se limpian los dos, se recalculan al volver a cerrar.
+        - sigue cerrada (editar una cerrada): se vuelven a mandar los valores que ya tenía, sin
+          recalcular. Así no se pierden aunque el PATCH reemplace las answers completas.
+        - sigue abierta: no se tocan.
         antes es la incidencia como la regresa get_list_incidences.
         """
         if not antes:
             return {}
         campo = self.incidence_fields['tiempo_transcurrido_cierre']
+        campo_fecha = self.incidence_fields['fecha_cierre']
         norm = lambda e: f"{e or ''}".lower().replace(' ', '_')
         estaba_cerrada = norm(antes.get('estatus')) == 'cerrado'
         # Sin estatus en el payload, el estatus no cambia.
         queda_cerrada = norm(estatus_nuevo) == 'cerrado' if estatus_nuevo else estaba_cerrada
         if not queda_cerrada:
-            return {campo: ''} if estaba_cerrada else {}
+            return {campo: '', campo_fecha: ''} if estaba_cerrada else {}
         if estaba_cerrada:
-            actual = antes.get('tiempo_transcurrido_cierre')
-            return {campo: actual} if actual else {}
+            res = {}
+            for c, k in ((campo, 'tiempo_transcurrido_cierre'), (campo_fecha, 'fecha_cierre')):
+                if antes.get(k):
+                    res[c] = antes.get(k)
+            return res
+        res = {campo_fecha: self.today_str(self.user.get('timezone') or 'America/Monterrey', date_format='datetime')}
         try:
             creada = self._incidencia_creada_en(antes.get('_id'))
         except Exception as e:
             print('tiempo_transcurrido_cierre: no se pudo leer la creación', antes.get('folio'), e)
-            return {}
+            return res
         transcurrido = datetime.now(timezone.utc) - creada
-        return {campo: self._texto_duracion(transcurrido.total_seconds())}
+        res[campo] = self._texto_duracion(transcurrido.total_seconds())
+        return res
 
     def update_incidence(self, data_incidences, folio, conservar_datos=False):
         '''
@@ -15353,7 +15904,8 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
                                 self.incidence_fields['grupo_etario'] :(c.get('grupo_etario') or "").lower().replace(" ","_"),
                                 self.incidence_fields['atencion_medica'] :c.get('atencion_medica',""),
                                 self.incidence_fields['retenido'] :c.get('retenido',""),
-                                self.incidence_fields['comentarios'] :c.get('comentarios',"")
+                                self.incidence_fields['comentarios'] :c.get('comentarios',""),
+                                **self._persona_tipo_empresa_answers(c),
                             }
                         )
                     answers.update({self.incidence_fields['personas_involucradas_incidencia']:personas_list})
@@ -18181,7 +18733,7 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
             'material': {'label': 'Material', 'paths': [f'answers.{f["grupo_materiales"]}.{f["producto_material"]}']},
         }
 
-    def transportistas_base_match(self, date_from=None, date_to=None):
+    def transportistas_base_match(self, date_from=None, date_to=None, locations=None):
         f = self.bitacora_transportista_fields
         match_filters = {
             'form_id': self.BITACORA_TRANSPORTISTAS,
@@ -18198,18 +18750,29 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
             match_filters[fecha_field] = {'$gte': date_from}
         elif date_to:
             match_filters[fecha_field] = {'$lte': date_to}
+        # Sin locations no se filtra: la app móvil todavía no las manda.
+        if locations:
+            values = locations if isinstance(locations, list) else [locations]
+            ubicacion_field = f'answers.{self.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID}.{self.mf["ubicacion"]}'
+            match_filters['$and'] = [{'$or': [
+                {ubicacion_field: {'$in': values}},
+                # Los programados anteriores a 2612-1804 no guardaban ubicación: se
+                # muestran en todas para no perder llegadas pendientes.
+                {f'answers.{f["estatus"]}': 'programado', ubicacion_field: {'$in': [None, '']}},
+            ]}]
         return match_filters
 
     def get_bitac_transportista_records(self, date_from=None, date_to=None,
                                          tipo_de_vehiculo=None, proveedor_cliente=None, anden_asignado=None,
                                          estatus=None, tipo_de_operacion=None, conductor=None, material=None,
-                                         search=None, skip=0, limit=None, pagination=False, facets=[]):
+                                         search=None, skip=0, limit=None, pagination=False, facets=[],
+                                         locations=None):
         f = self.bitacora_transportista_fields
-        match_filters = self.transportistas_base_match(date_from, date_to)
+        match_filters = self.transportistas_base_match(date_from, date_to, locations)
         # Buscador avanzado: los filtros del panel y las búsquedas llegan como facets.
         facet_conditions = self.build_facets_match(self.transportistas_search_fields(), facets)
         if facet_conditions:
-            match_filters['$and'] = facet_conditions
+            match_filters['$and'] = match_filters.get('$and', []) + facet_conditions
 
         if tipo_de_vehiculo:
             values = tipo_de_vehiculo if isinstance(tipo_de_vehiculo, list) else [tipo_de_vehiculo]
@@ -19393,8 +19956,11 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
         # 'inspeccion_materiales' es un toggle aparte (no una etapa del kanban): si carga/
         # descarga es solo informativa, esto controla si además exige inspeccionar cantidad
         # física de materiales antes de dejar avanzar a inspección de salida.
+        # 'desglose_materiales' es sub-toggle de inspeccion_materiales: si se pide
+        # el desglose de empaque antes de capturar cantidades físicas.
         etapas_activas = (data or {}).get('etapas_activas') or [
             'inspeccion_de_entrada', 'carga_/_descarga', 'inspeccion_salida', 'inspeccion_materiales',
+            'desglose_materiales',
         ]
         # Kanban View: qué columnas del kanban se muestran para esta cuenta — es
         # puramente visual, no afecta el flujo/estatus real de la bitácora (a
@@ -19436,8 +20002,8 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
     def get_search_fields_transportistas(self):
         return self.search_fields_config(self.transportistas_search_fields())
 
-    def get_search_counts_transportistas(self, date_from=None, date_to=None, facets=[], candidates=[]):
-        base_match = self.transportistas_base_match(date_from, date_to)
+    def get_search_counts_transportistas(self, date_from=None, date_to=None, facets=[], candidates=[], locations=None):
+        base_match = self.transportistas_base_match(date_from, date_to, locations)
         return self.count_facet_candidates(base_match, self.transportistas_search_fields(), facets, candidates)
 
     def get_inspeccion_record(self, record_id, tipo):
@@ -19557,10 +20123,13 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
         La norma es una etiqueta de la fila: la forma la decide la columna Forma,
         no la norma. Por eso se regresa la norma de cada forma resuelta
         (`norma_por_tipo`) y un resumen de las que de verdad aplican
-        (`norma_resumen`: basc, ctpat o mixta), para que el badge no diga BASC
-        cuando solo una fila lo es. Una forma default cuenta como CTPAT.
+        (`norma_resumen`: ctpat, basc, oea o mixta), para que el badge no diga BASC
+        cuando solo una fila lo es. Una forma default cuenta como CTPAT. La norma
+        de la fila pasa tal cual: una norma nueva (como OEA) solo pide agregarla
+        a las opciones de la forma de configuración y al badge del front.
         `norma` se conserva con su criterio de siempre (alguna fila BASC) porque
-        la app móvil lo lee.
+        la app móvil lo lee y solo conoce basc y ctpat: una ubicación OEA la ve
+        la app como CTPAT.
 
         La ubicación se compara sin espacios de más, mayúsculas ni acentos. Si
         hay dos filas para la misma ubicación, tipo y subtipo, gana la última
@@ -20080,6 +20649,10 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
                     bf['proveedor_cliente']:     mat.get('proveedor_cliente', ''),
                     bf['orden_de_compra']:       mat.get('orden_compra', ''),
                     bf['anden_asignado']:        lugar.get('anden', ''),
+                    self.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID: {
+                        self.mf['ubicacion']:   lugar.get('ubicacion') or '',
+                        self.mf['nombre_area']: lugar.get('area') or '',
+                    },
                 },
             })
             res_stub = self.lkf_api.post_forms_answers(b_metadata)
@@ -20249,352 +20822,51 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
         Analiza uno o varios archivos de un acceso de transportista.
         Acepta mezcla de imágenes y documentos (PDFs, JPGs, PNGs).
 
+        El análisis va en tres hilos en paralelo, uno por cada botón de la
+        captura (conductor, vehículo, carga): cada hilo recibe solo sus
+        archivos y un prompt especializado (accesos/transportistas_ia.py).
+        Después se fusionan en un solo resultado con la forma de siempre.
+        Un archivo sin `tipo_hint` reconocible va al prompt general de antes;
+        si ninguno trae categoría, todo corre como antes en una sola llamada.
+        Si un hilo detecta un archivo de otra categoría (botón equivocado),
+        ese archivo se vuelve a analizar en el hilo que le toca.
+
         Tipos de archivos soportados:
-        - Foto de placas / vehículo
-        - Foto del conductor
-        - Licencia de conducir
-        - Tarjeta de circulación (tractor o remolque)
-        - Bill of Lading (BL) / conocimiento de embarque
-        - Pedimento de importación temporal
-        - Orden de compra / factura / manifiesto de carga
-        - Documento de autorización de salida de puerto
-        - Foto o documento del contenedor
+        - Conductor: licencia federal / estatal / extranjera, INE, pasaporte,
+          gafete de empresa, constancia de aptitud psicofísica, foto
+        - Vehículo: tarjeta de circulación (tractor o remolque), importación
+          temporal de remolque, fotos de tracto, remolque, contenedor, sellos
+        - Carga: carta porte, factura / orden de compra, ASN / shipment,
+          Bill of Lading, pedimento, salida de puerto, carta de ruta, fotos
 
         Args:
             image_source: URL, ruta local, o lista. Acepta imágenes y PDFs remotos.
                           Cada elemento puede ser un string (URL) o un dict
                           {'file_url': ..., 'file_name': ..., 'tipo_hint': ...} —
-                          `tipo_hint` es opcional: una etiqueta legible (en español)
-                          que el usuario ya asignó a ese archivo antes de analizar,
-                          usada como prior de alta confianza (no reemplaza la
-                          verificación contra el contenido real de la imagen).
+                          `tipo_hint` es opcional: la categoría del botón que se
+                          usó al capturar o el label del tipo de documento. Decide
+                          el hilo y va al prompt como prior de alta confianza (no
+                          reemplaza la verificación contra la imagen real).
             model:        Modelo OpenRouter ('google/gemini-3.5-flash' recomendado para docs).
 
         Returns:
-            dict con status_code, data, msg.
+            dict con status_code, data, msg (y warnings si hay advertencias).
         """
         if not self.ai:
             return {'status_code': 400, 'msg': 'OpenRouter no configurado'}
 
-        system = (
-            "You are a certified security supervisor and CTPAT compliance specialist at an industrial facility. "
-            "You process transport access events by analyzing any combination of: vehicle photos, license plates, "
-            "driver photos, driver licenses, vehicle registration cards (tarjeta de circulación) for both tractors "
-            "and trailers, Bills of Lading, temporary import permits (pedimentos), port release documents, "
-            "purchase orders, cargo manifests, and container photos. "
-            "All inputs refer to ONE transport access event, which may include MULTIPLE remolques and MULTIPLE "
-            "contenedores, each with its own tarjeta de circulación or documentation, and each potentially carrying "
-            "DIFFERENT cargo. "
-            "You ONLY extract information that is clearly visible or printed in the provided files. "
-            "You NEVER invent, estimate, or hallucinate data, and you NEVER let data from one vehicle, remolque, "
-            "contenedor, or cargo line overwrite or merge with data belonging to a different one. "
-            "If a field is not present in any document, return null — never guess. "
-            "Always respond with a single valid JSON object and nothing else — "
-            "no markdown, no backticks, no explanation, no preamble."
-        )
-
-        prompt = (
-            "Analyze all provided files (images and/or documents) as a single transport access event. "
-            "The files are provided in order: the first is imagen_1, the second is imagen_2, and so on — "
-            "this numbering is PER FILE, not per page. A single file can be a multi-page PDF containing "
-            "several distinct photos or document pages (e.g. a PDF with 9 different evidence photos, or a "
-            "PDF with 3 pages: cover letter, invoice, packing list). When that happens, EVERY page/photo "
-            "found inside that one file still gets the SAME `fuente` value (that file's imagen_N) — never "
-            "invent a new imagen_N for a page just because it is the file's 2nd, 3rd, etc. internal page. "
-            "Use the `pagina` field on each `documentos_detectados` entry to indicate which page/photo "
-            "number WITHIN that file it corresponds to (1 for the first page/photo of that file, 2 for the "
-            "second, etc.), so a page can still be told apart from others in the same file. "
-            "WORKED EXAMPLE: suppose the input list has 2 files — file 1 is a 3-page PDF (a driver photo, a "
-            "container photo, and a Carta de Ruta) and file 2 is a 1-page Bill of Lading. The CORRECT output "
-            "has THREE `documentos_detectados` entries with `fuente`:\"imagen_1\" (using `pagina` 1, 2, and 3 "
-            "respectively, one per internal page, each with its own `tipo`), and ONE entry with "
-            "`fuente`:\"imagen_2\", `pagina`:1. It would be WRONG to output fuente values imagen_1, imagen_2, "
-            "imagen_3, imagen_4 for that example — there are only 2 actual files, so fuente can never exceed "
-            "the number of files provided, no matter how many total pages/photos are found across all of them. "
-            "HARD RULE: count the DISTINCT `fuente` values you use across the entire `documentos_detectados` "
-            "array — that count must be EXACTLY equal to the number of files given to you, never more. Before "
-            "moving on to describe the next page/photo you find, first check whether it belongs to a file whose "
-            "imagen_N you already used for a previous entry — if so, reuse that same `fuente` and only increase "
-            "`pagina`; only introduce a new, higher `fuente` value once you have moved on to inspecting the next "
-            "actual file in the input list. "
-            "Files may include vehicle photos, driver photos, driver licenses, vehicle registration cards, "
-            "Bills of Lading, pedimentos, port documents, purchase orders, container photos, or a Carta de "
-            "Ruta (Dominican customs internal-transit authorization). "
-            "Extract every field you can find. If a field is absent from all provided files, use null. "
-            "\n\n"
-            "IMPORTANT ON CARGO-TO-UNIT LINKING: when a document (Bill of Lading, packing list, manifest) breaks "
-            "down cargo per container or trailer — e.g. a container number is followed by its own weight, volume, "
-            "package count, and product description — that cargo line belongs EXCLUSIVELY inside that container's "
-            "own `materiales` array (nested inside its entry in `contenedores[]`), matched by container number "
-            "first, or by the weight/volume/package figures printed right next to that container's row if the "
-            "number match is unclear. Do the same for remolques when cargo is described per-trailer. "
-            "A cargo line may also carry its OWN purchase-order reference distinct from the shipment-level PO — "
-            "capture it in that material's own `no_orden_compra` field when present, without overwriting "
-            "`embarque.no_orden_compra`. "
-            "If a summary line states a type/quantity that applies to multiple units (e.g. '2 x 40HC CONTAINER' "
-            "before individual container rows), apply that type to EACH of those containers' `tipo` field unless a "
-            "specific row overrides it — do not leave it null just because it was only stated once at the top. "
-            "Only use the top-level `materiales` array as a FALLBACK, for cargo that cannot be attributed to any "
-            "specific contenedor or remolque (e.g. loose cargo directly on a rigid vehicle with no container/trailer "
-            "breakdown, or a generic document that does not specify per-unit contents). Never duplicate the same "
-            "cargo line in both a specific unit's materiales and the top-level materiales. "
-            "\n\n"
-            "IMPORTANT ON REPEATING ITEM#/PART-NUMBER SHIPMENT MANIFESTS (e.g. OEM/EDI-style forms with a "
-            "'Details' section listing multiple ITEM#, SERIAL#, SHIPPED QTY, PO# blocks — common in automotive/"
-            "GM-style shipment paperwork such as ASN or MGO shipment forms): each such block is ONE DISTINCT "
-            "cargo line — extract it as its own entry in `materiales`, never merge multiple blocks into one "
-            "entry or drop all but one. Map `producto` to that block's ITEM#/part number (or its description if "
-            "one is printed), `cant_esperada` to that block's SHIPPED QTY with its unit, and `no_orden_compra` to "
-            "that block's own PO# — when the PO# differs between blocks, record each on its own material rather "
-            "than collapsing them into a single shipment-level PO. Do NOT invent a new contenedor or remolque "
-            "entry per ITEM# block — these forms usually describe cargo riding on a SINGLE trailer/container "
-            "already identified elsewhere in the same event (e.g. by a CARRIER REF NO, CONVEYANCE IDENTIF., or a "
-            "remolque number matching another document). Attach all these materiales entries to that one unit's "
-            "`materiales` array (or to the top-level `materiales` fallback if no unit is otherwise identified) — "
-            "never one manufactured contenedor/remolque per row. "
-            "A field like 'PACKAGE TYPE' or 'CONTAINER QTY' on this kind of form describes HOW the cargo is "
-            "packaged (a packaging code, or a count of packages) — it is NEVER a unique container/box "
-            "identifier, even if the exact same value repeats identically across every row. Never copy it into "
-            "`no_caja` or `no_contenedor` just because it sits in a container-labeled column; only put a value "
-            "there when it is a genuinely distinct identifier per unit (an ISO container number, an internal "
-            "asset/box number, etc.) — otherwise leave it null. "
-            "`producto` must always be an actual description of the cargo/goods (an item or part description, a "
-            "part number, or a commodity name) — never a company name (carrier, shipper/remitente, consignee/"
-            "destinatario, customer, or any party name) copied over from a different field or a different "
-            "document in the same batch. If the manifest itself provides no product description, use its ITEM#/"
-            "part number as `producto` instead of leaving it null, and only use null if that cargo line has "
-            "truly no identifying text at all. This rule OVERRIDES any company/party name that also appears "
-            "elsewhere in the same batch of documents — a shipper/remitente name belongs ONLY in "
-            "`embarque.proveedor_cliente`, and must never be substituted as `producto` for a cargo line just "
-            "because no better description was found; using the ITEM#/part number is always preferable to using "
-            "a party name. WORKED EXAMPLE: a 'Details' table with 3 blocks — ITEM# 85750949 / RECORD YEAR 6 / "
-            "SHIPPED QTY 98 Each / PO# 3NF801G0, ITEM# 85750950 / RECORD YEAR 6 / SHIPPED QTY 49 Each / PO# "
-            "3NF801G0, ITEM# 85757065 / RECORD YEAR 6 / SHIPPED QTY 49 Each / PO# 3NF801GV — must produce THREE "
-            "materiales: {producto: \"85750949\", cant_esperada: \"98 Each\", no_orden_compra: \"3NF801G0\"}, "
-            "{producto: \"85750950\", cant_esperada: \"49 Each\", no_orden_compra: \"3NF801G0\"}, {producto: "
-            "\"85757065\", cant_esperada: \"49 Each\", no_orden_compra: \"3NF801GV\"} — never the shipper's "
-            "company name as producto, and never RECORD YEAR (a record-keeping/catalog year, unrelated to "
-            "quantity) as cant_esperada. `cant_esperada` must come EXCLUSIVELY from a field explicitly labeled as "
-            "a quantity/qty/amount shipped (SHIPPED QTY, CYTD QTY, cantidad, etc.) — never from RECORD YEAR, "
-            "ITEM#, PO#, or any other unrelated numeric field on the same row, even if it is the closest number "
-            "to the quantity column. "
-            "\n\n"
-            "IMPORTANT ON CLOSED-LIST FIELDS (tipo_vehiculo, remolques[].tipo, contenedores[].tipo): these values "
-            "feed a form with FIXED dropdown options — there is NO 'otro' catch-all option available downstream. "
-            "If the document clearly states a type that matches one of the listed options, use that exact listed "
-            "value. If the document states a type that does NOT match any listed option (e.g. 'furgón' when it's "
-            "not in the list), do NOT force it into the closest option and do NOT return null — instead return the "
-            "type EXACTLY as written/stated in the document, as free text, so a human can review and map it "
-            "manually. Only return null if no type information is present at all. "
-            "\n\n"
-            "IMPORTANT ON VEHICLE ARTICULATION (camion vs. trailer): "
-            "A camion (rigid/straight truck) has the cab and cargo box built on ONE single chassis — they cannot "
-            "be separated. A trailer (tractocamion articulado) is TWO separable pieces joined by a fifth wheel "
-            "(quinta rueda): the tracto (cab + engine, no cargo box of its own) pulling a semirremolque (the box, "
-            "which can be unhitched and stands alone on its own landing gear). "
-            "DECISION RULE: if the vehicle has a separable remolque (i.e. you will be listing one or more entries "
-            "in remolques[]), set vehiculo.tipo_vehiculo to \"trailer\" — do NOT also describe the box type "
-            "(caja_seca, plataforma, etc.) at the vehiculo level, that belongs exclusively in remolques[].tipo. "
-            "If there is NO separable remolque (rigid single-chassis vehicle), set vehiculo.tipo_vehiculo to "
-            "whichever rigid type applies (torton, camion, van, pick_up, pipa, volteo), following the closed-list "
-            "rule above. Leave remolques[] empty in that case. "
-            "\n\n"
-            "IMPORTANT: remolques are trailers/flatbeds pulled by the truck. "
-            "contenedores are ISO shipping containers (they have an alphanumeric container number like ECMU7740351, "
-            "distinct from any internal box/asset number the facility may also assign). "
-            "A remolque may carry a contenedor — if so, list the trailer in remolques and the container in "
-            "contenedores. There may be MORE THAN ONE remolque and MORE THAN ONE contenedor in the same event — "
-            "keep each one as a separate entry in its array, never merge two different units into one entry. "
-            "\n\n"
-            "IMPORTANT ON PLATES: a plate value must come from a field EXPLICITLY labeled as a plate (\"PLACAS\", "
-            "\"No. de Placas\", a physical plate photo, etc.). Do NOT confuse a plate with a nearby barcode, folio, "
-            "or document-verification code — these are different alphanumeric strings that often sit next to a "
-            "barcode graphic for document authentication purposes, not the physical plate, even if their format "
-            "superficially resembles a plate. When in doubt, prefer the value under an explicit plate label over "
-            "any other nearby code. "
-            "A single physical vehicle or remolque can have its plate appear in more than one source — a photo of "
-            "the plate itself, an incidental mention in another document, AND its own tarjeta de circulación / "
-            "pedimento. These are DIFFERENT sources describing the SAME plate, and must be kept in SEPARATE fields, "
-            "never overwriting one another: use `placa`/`placas` for what you read from a photo or an incidental/ "
-            "general mention, and `placa_tarjeta_circulacion`/`placas_tarjeta_circulacion` EXCLUSIVELY for the plate "
-            "printed under an explicit plate label on that specific entity's own registration/import document. "
-            "If there are multiple remolques, each with its own tarjeta/pedimento document, match each document to "
-            "the correct remolque using its no_caja/unit number/no_economico or contextual order. If you cannot "
-            "confidently match a document to a specific remolque, still record its plate value in the most likely "
-            "remolque's `placas_tarjeta_circulacion` and note the ambiguity in that remolque's `comentarios` — never "
-            "drop the value just because the match is uncertain. "
-            "\n\n"
-            "IMPORTANT ON SEAL NUMBERS (no_sello_documento / no_sello_fisico): a container or trailer can show MORE "
-            "THAN ONE physical seal in photos (e.g. a carrier lock seal, a security tag, AND the official customs/"
-            "shipper seal), and their numbers will differ from what is printed in text documents — this is normal "
-            "and does not mean any of them is wrong. Do NOT try to decide which one is 'the real seal' yourself: "
-            "just report each source into its own field, exactly as it appears there. `no_sello_documento` is "
-            "whatever seal number is printed in text on a BL/factura/packing list/carta de ruta/pedimento/"
-            "manifiesto for that unit — leave it null if no document prints one. `no_sello_fisico` is whatever seal "
-            "number you read directly off a photograph of a physical seal/tag on that unit — leave it null if no "
-            "such photo is provided. Fill BOTH independently whenever both kinds of source exist, even if their "
-            "values disagree; the decision of which one to trust is made downstream in code, not by you. "
-            "\n\n"
-            "IMPORTANT ON DRIVER IDENTIFICATION (conductor.nombre / conductor.no_licencia): `no_licencia` must come "
-            "EXCLUSIVELY from an official government-issued driving license/permit document. Never use a number "
-            "from a company badge, employee ID card, lanyard, or gafete as `no_licencia` — those are internal/"
-            "corporate identifiers, not driving licenses; if that is the only ID-like number visible, leave "
-            "`no_licencia` null and, if useful, mention the badge number in `observaciones` instead. "
-            "`conductor.nombre`, in contrast, is NOT limited to license/permit documents — it can also appear on an "
-            "official transit/customs authorization document such as a Carta de Ruta, which typically lists the "
-            "assigned driver by name alongside the container/seal/carrier data. These forms are often photographed "
-            "at an angle where a column's header label is cropped or unreadable, but the name value itself is still "
-            "legible — in that case, use the document's standard layout and the surrounding fields (container "
-            "number, seal, compañía transportista, sindicato de camioneros) to infer that a legible person's name "
-            "sitting in that position is the driver, and fill `conductor.nombre` accordingly rather than returning "
-            "null just because the column label itself was cut off. "
-            "\n\n"
-            "IMPORTANT ON DATES: interpret dates according to the document's own convention before converting to "
-            "YYYY-MM-DD — English-language documents (BL, invoices) typically use MM/DD/YYYY, Mexican documents "
-            "(pedimentos, tarjetas, licencias) typically use DD/MM/YYYY. If the convention is genuinely ambiguous "
-            "for a given date, keep the original string as printed instead of guessing day vs. month. "
-            "If different documents in the same event show dates that are inconsistent with each other in a way "
-            "that cannot be explained by normal shipment lead times (e.g. a loading date years apart from the "
-            "invoice or BL issue date), do not silently pick one and treat it as resolved — report the value you "
-            "found and flag the inconsistency in `observaciones`, and let it lower `confianza` accordingly. "
-            "\n\n"
-            "Return ONLY a JSON object with this exact structure:\n"
-            "{\n"
-
-            # ── VEHÍCULO ──────────────────────────────────────────────────
-            '  "vehiculo": {\n'
-            '    "transportista": "string — carrier company name (e.g. TRAMO TRANSPORTES MONTERREY SA DE CV), or null",\n'
-            '    "procedencia": "string — city or state of origin of the vehicle/shipment if visible on any document, or null",\n'
-            '    "tipo_vehiculo": "string — one of: torton, camion, van, pick_up, pipa, volteo, trailer, or null. See DECISION RULE and CLOSED-LIST rule above. Never use caja_seca/caja_refrigerada/plataforma/etc here — those belong to remolques[].tipo.",\n'
-            '    "marca": "string — truck/tractor brand (Kenworth, Freightliner, International, Volvo, etc.), or null",\n'
-            '    "modelo": "string — truck model year if visible (e.g. 2019), or null",\n'
-            '    "color": "string — main cab color. PRIORITY: extract visually from vehicle/plate photos if provided. Fall back to text on registration card only if no vehicle photo is present. Use Spanish color names (Blanco, Negro, Rojo, Azul, Gris, Verde, Amarillo, Naranja, Cafe, Plateado, etc.), or null",\n'
-            '    "placa": "string — tractor/cab license plate as read from a vehicle/plate photo or an incidental mention in another document, exactly as printed, or null",\n'
-            '    "placa_tarjeta_circulacion": "string — tractor/cab license plate extracted EXCLUSIVELY from an explicit plate label on a tarjeta_circulacion_vehiculo document, exactly as printed, or null",\n'
-            '    "no_economico": "string — carrier economic number / rótulo on the vehicle, or null"\n'
-            '  },\n'
-
-            # ── CONDUCTOR ─────────────────────────────────────────────────
-            '  "conductor": {\n'
-            '    "nombre": "string — driver full name from license or permit document, or null",\n'
-            '    "no_licencia": "string — driver license number exactly as printed, or null",\n'
-            '    "vigencia_licencia": "string — license expiration date in YYYY-MM-DD format, or null",\n'
-            '    "rfc": "string — RFC if shown on any document, or null",\n'
-            '    "acompanante": "string — co-driver or helper full name if visible on any document, or null"\n'
-            '  },\n'
-
-            # ── REMOLQUES ─────────────────────────────────────────────────
-            '  "remolques": [\n'
-            '    {\n'
-            '      "tipo": "string — trailer box type: caja_seca, plataforma, caja_refrigerada, ganadero, basculante, portavehiculos, caravana, or null. This is a CLOSED LIST (no otro option downstream) — see CLOSED-LIST rule above.",\n'
-            '      "no_caja": "string — trailer box/unit number (número económico de caja) from registration card or visible on unit, or null",\n'
-            '      "no_sello_documento": "string — seal number for this trailer EXACTLY as printed in any text document (BL, factura, packing list, carta de ruta, pedimento, manifiesto), or null if no document states one. See IMPORTANT ON SEAL NUMBERS below — do NOT put a photo-only reading here.",\n'
-            '      "no_sello_fisico": "string — seal number read directly off a photograph of the physical seal/tag on this trailer, or null if no such photo is provided or none is legible.",\n'
-            '      "placas": "string — trailer license plate as read from a photo or an incidental mention, exactly as printed, or null",\n'
-            '      "placas_tarjeta_circulacion": "string — trailer license plate extracted EXCLUSIVELY from an explicit plate label on this trailer\'s own tarjeta/pedimento document, exactly as printed, or null",\n'
-            '      "color": "string — trailer color in Spanish (Blanco, Gris, Rojo, etc.), or null",\n'
-            '      "comentarios": "string — any relevant note about this trailer (damage, anomaly, ambiguous document match, tipo that did not match the closed list, etc.), or null",\n'
-            '      "materiales": [\n'
-            '        {\n'
-            '          "producto": "string — cargo/product description, or null",\n'
-            '          "lote": "string — lot or batch number if stated, or null",\n'
-            '          "cant_esperada": "string — expected quantity with unit if stated, or null",\n'
-            '          "peso": "string — gross weight with unit, or null",\n'
-            '          "volumen": "string — volume with unit if stated, or null",\n'
-            '          "no_orden_compra": "string — PO number specific to THIS cargo line, if different from embarque.no_orden_compra, or null"\n'
-            '        }\n'
-            '      ]\n'
-            '    }\n'
-            '  ],\n'
-
-            # ── CONTENEDORES ──────────────────────────────────────────────
-            '  "contenedores": [\n'
-            '    {\n'
-            '      "tipo": "string — ISO container type: 20GP, 40GP, 40HC, 20RF, 40RF, 40HR, 20OT, 40OT, 20FR, 40FR, iso_tank, 20VH, open_side, or null. This is a CLOSED LIST (no otro option downstream) — see CLOSED-LIST rule above. Remember to apply a type stated once in a summary line to every matching container (see CARGO-TO-UNIT LINKING above).",\n'
-            '      "no_contenedor": "string — official ISO container number exactly as printed (e.g. ECMU7740351, EGHU9785216), or null",\n'
-            '      "no_caja": "string — internal facility box/asset number for this container, if separately assigned and distinct from no_contenedor, or null",\n'
-            '      "no_sello_documento": "string — seal number for this container EXACTLY as printed in any text document (BL, factura, packing list, carta de ruta, pedimento, manifiesto), or null if no document states one. See IMPORTANT ON SEAL NUMBERS below — do NOT put a photo-only reading here.",\n'
-            '      "no_sello_fisico": "string — seal number read directly off a photograph of the physical seal/tag on this container, or null if no such photo is provided or none is legible.",\n'
-            '      "placas": "string — chassis plate if visible, or null",\n'
-            '      "color": "string — container color in Spanish, or null",\n'
-            '      "comentarios": "string — any relevant note about this container (damage, anomaly, tipo that did not match the closed list, etc.), or null",\n'
-            '      "materiales": [\n'
-            '        {\n'
-            '          "producto": "string — cargo/product description for THIS container specifically (e.g. from its own row in the BL), or null",\n'
-            '          "lote": "string — lot or batch number if stated, or null",\n'
-            '          "cant_esperada": "string — expected quantity with unit as stated for THIS container (e.g. 1820 CAS), or null",\n'
-            '          "peso": "string — gross weight with unit for THIS container (e.g. 22944.063 KG), or null",\n'
-            '          "volumen": "string — volume with unit for THIS container (e.g. 32.684 M3), or null",\n'
-            '          "no_orden_compra": "string — PO number specific to THIS cargo line, if different from embarque.no_orden_compra, or null"\n'
-            '        }\n'
-            '      ]\n'
-            '    }\n'
-            '  ],\n'
-
-            # ── MATERIALES SIN ASIGNAR ──────────────────────────────────
-            '  "materiales": [\n'
-            '    {\n'
-            '      "producto": "string — cargo/product description that could NOT be attributed to a specific contenedor or remolque, or null",\n'
-            '      "lote": "string — lot or batch number if stated, or null",\n'
-            '      "cant_esperada": "string — expected quantity with unit if stated, or null",\n'
-            '      "peso": "string — gross weight with unit, or null",\n'
-            '      "volumen": "string — volume with unit if stated, or null"\n'
-            '    }\n'
-            '  ],\n'
-
-            # ── EMBARQUE ──────────────────────────────────────────────────
-            '  "embarque": {\n'
-            '    "proveedor_cliente": "string — shipper, supplier or consignee company name, or null",\n'
-            '    "no_orden_compra": "string — shipment-level purchase order / OC number, or null. If multiple containers each carry their own distinct PO, list those in each material\'s own no_orden_compra instead, and put here only a PO that applies to the whole shipment (or leave null if there is none at that level).",\n'
-            '    "no_bl": "string — Bill of Lading number, or null",\n'
-            '    "no_pedimento": "string — pedimento or customs document number, or null",\n'
-            '    "no_autorizacion_puerto": "string — port release authorization number, or null",\n'
-            '    "origen": "string — place/port of loading or origin, or null",\n'
-            '    "destino": "string — place/port of discharge or delivery, or null",\n'
-            '    "fecha_embarque": "string — on-board or shipment date (YYYY-MM-DD if possible), or null"\n'
-            '  },\n'
-
-            # ── METADATA ──────────────────────────────────────────────────
-            '  "documentos_detectados": [\n'
-            '    {\n'
-            '      "fuente": "string — imagen_1 / imagen_2 / imagen_3 ... — the position of the FILE in the input list (never a running page count across files — see numbering rule at the top of this prompt)",\n'
-            '      "pagina": "integer — page/photo number WITHIN that file (1 for the first page/photo of that file, 2 for the second, etc.), so distinct pages of the same multi-page file can be told apart even though they share the same fuente",\n'
-            '      "tipo": "string — one of: identificacion_chofer, licencia, foto_conductor, tarjeta_circulacion_vehiculo, tarjeta_circulacion_remolque, carta_porte, carta_de_ruta, factura_orden_compra, foto_placa_vehiculo, evidencia_carga, conocimiento_embarque_bl. IMPORTANT: identificacion_chofer is an official ID document (INE, passport, company badge) showing the driver\'s personal data; a driver\'s license is licencia, not identificacion_chofer. foto_conductor is a photo of the driver\'s face. tarjeta_circulacion_vehiculo belongs to the tractor/cab; tarjeta_circulacion_remolque belongs to a trailer (this also covers a pedimento de importación temporal de remolques, which functions like a trailer registration document) — never confuse the two, and never confuse either with identificacion_chofer / foto_conductor. carta_de_ruta is a Dominican Ministerio de Hacienda / Dirección General de Aduanas internal-transit authorization (fields typically include propietario, sello control, número de contenedor, chofer, compañía transportista, sindicato de camioneros) — this is DIFFERENT from carta_porte (a waybill/manifest), do not conflate the two. THIS FIELD HAS NO otro CATCH-ALL: this value is shown directly to the end user as a label under the uploaded file in the access form, so it must always be informative. If a file does not clearly match any of the listed types, do NOT return \'otro\' — instead return a short, specific description in Spanish of what the document/photo actually is (e.g. \'foto general del contenedor\', \'manifiesto de carga\', \'foto de sello de seguridad\', \'documento no identificado — ilegible\'), written the way a person reviewing the access would want to see it as a label, so it is never a dead-end value like \'otro\'."\n'
-            '    }\n'
-            '  ],\n'
-            '  "observaciones": "string — CTPAT flags, anomalies, damage, incomplete docs, ambiguous plate/document matches, tipos that did not match a closed list, cargo that could not be attributed to a specific unit, or anything security-relevant, or null",\n'
-            '  "confianza": "string — alto: all key documents present and legible, no null in critical fields (vehiculo.placa, conductor.nombre, at least one remolque or contenedor if cargo is present), and no unresolved conflicts | medio: 1-2 documents illegible or secondary fields missing | bajo: key documents missing/illegible, or inconsistencies (e.g. unmatched tarjeta/plate, unlinked cargo, conflicting seal numbers, conflicting dates) across sources"\n'
-            "}"
-        )
-
-        if extra_instructions:
-            prompt += f"\n\nAdditional instructions: {extra_instructions}"
-
-        hints = {}
         if isinstance(image_source, str):
             image_source = [image_source]
-        elif isinstance(image_source, list):
-            hints = {
-                f'imagen_{i+1}': img['tipo_hint']
-                for i, img in enumerate(image_source)
-                if isinstance(img, dict) and img.get('tipo_hint')
-            }
-            image_source = [
-                img['file_url'] if isinstance(img, dict) else img
-                for img in image_source
-            ]
-
-        if hints:
-            hint_lines = "\n".join(f"- {k}: {v}" for k, v in hints.items())
-            prompt += (
-                "\n\nUser-provided type hints per file (high-confidence priors from the "
-                "person uploading, but still verify against the actual visual content — "
-                "if an image clearly does not match its hint, trust the image and note the "
-                f"discrepancy in `observaciones`):\n{hint_lines}"
-            )
+        archivos = []
+        for img in image_source if isinstance(image_source, list) else []:
+            if isinstance(img, dict):
+                archivos.append({'url': img.get('file_url'), 'hint': img.get('tipo_hint')})
+            else:
+                archivos.append({'url': img, 'hint': None})
 
         sources = []
-        for src in image_source:
+        for archivo in archivos:
+            src = archivo['url']
             if isinstance(src, str) and src.lower().endswith('.pdf') and src.startswith('http'):
                 r = requests.get(src, timeout=30)
                 r.raise_for_status()
@@ -20603,28 +20875,68 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
             else:
                 sources.append(src)
 
-        source_index = {f'imagen_{i+1}': src for i, src in enumerate(image_source)}
-        print('>>> ocr_acceso_transportista sources=', [s[:80] for s in sources])
+        source_index = {f'imagen_{i+1}': archivo['url'] for i, archivo in enumerate(archivos)}
+        print('>>> ocr_acceso_transportista sources=', [str(s)[:80] for s in sources])
 
-        try:
-            raw_text = self.ai.ocr_general(sources, system, prompt, model=model, max_tokens=8000)
-        except ValueError as e:
-            return {'status_code': 500, 'msg': f'Error al parsear respuesta del modelo: {e}'}
-        except RuntimeError as e:
-            print('>>> ocr_acceso_transportista error OpenRouter:', e)
-            if str(e).startswith(('OpenRouter [429]', 'OpenRouter [502]', 'OpenRouter [503]')):
-                return {'status_code': 500, 'msg': (
-                    'El servicio de IA está saturado en este momento; espera unos segundos.'
-                )}
-            return {'status_code': 500, 'msg': f'Error al llamar a OpenRouter: {e}'}
+        grupos = defaultdict(list)
+        for i, archivo in enumerate(archivos):
+            grupos[transportistas_ia.categoria_de_hint(archivo['hint']) or 'general'].append(i)
+        print('>>> ocr_acceso_transportista hilos=', dict(grupos))
 
-        datos = {}
-        if raw_text.get('choices'):
-            choices = raw_text['choices']
-            if isinstance(choices, list) and len(choices) > 0:
-                content = choices[0].get('message', {}).get('content')
-                if content:
-                    datos = content
+        resultados, fallas = self._transp_ia_ronda(grupos, archivos, sources, extra_instructions, model)
+
+        # Archivos que su hilo reconoció como de otra categoría: se quitan de
+        # ese hilo y se analizan otra vez en el que les toca (una sola vez).
+        reasignar = defaultdict(list)
+        for categoria, lista in resultados.items():
+            for datos in lista:
+                fuera = datos.pop('fuera_de_categoria', None)
+                for item in fuera if isinstance(fuera, list) else []:
+                    destino = str((item or {}).get('categoria') or '').strip().lower()
+                    m = re.match(r'imagen_(\d+)$', str((item or {}).get('fuente') or ''))
+                    if not m or destino not in transportistas_ia.CATEGORIAS or destino == categoria:
+                        continue
+                    i = int(m.group(1)) - 1
+                    if i in grupos.get(categoria, []) and i not in reasignar[destino]:
+                        reasignar[destino].append(i)
+                        datos['documentos_detectados'] = [
+                            d for d in (datos.get('documentos_detectados') or [])
+                            if not (isinstance(d, dict) and d.get('fuente') == f'imagen_{i+1}')
+                        ]
+        notas_reasignacion = []
+        if reasignar:
+            print('>>> ocr_acceso_transportista reasignados=', dict(reasignar))
+            movidos = {i for indices in reasignar.values() for i in indices}
+            # Un hilo que se quedó sin archivos propios no aporta nada (solo
+            # diría "no recibí documentos de mi categoría"): se descarta.
+            for categoria in list(resultados):
+                if categoria in grupos and set(grupos[categoria]) <= movidos:
+                    resultados.pop(categoria)
+            etiquetas = {'conductor': 'del conductor', 'vehiculo': 'del vehículo', 'carga': 'de carga'}
+            for destino, indices in reasignar.items():
+                for i in indices:
+                    origen = next(c for c, idx in grupos.items() if i in idx)
+                    notas_reasignacion.append(
+                        f"imagen_{i+1} se subió como documento {etiquetas.get(origen, origen)} pero es "
+                        f"documento {etiquetas[destino]}; se analizó como tal.")
+            # El hint del botón equivocado ya no sirve: la segunda ronda va sin él.
+            archivos_2 = [dict(a, hint=None) if i in movidos else a for i, a in enumerate(archivos)]
+            extra, fallas_extra = self._transp_ia_ronda(reasignar, archivos_2, sources, extra_instructions, model)
+            for categoria, lista in extra.items():
+                for datos in lista:
+                    datos.pop('fuera_de_categoria', None)
+                resultados.setdefault(categoria, []).extend(lista)
+            fallas += fallas_extra
+
+        if not resultados:
+            return fallas[0][1] if fallas else {'status_code': 500, 'msg': 'No se recibieron archivos para analizar'}
+
+        if list(resultados) == ['general'] and len(resultados['general']) == 1 and not fallas:
+            datos = resultados['general'][0]
+        else:
+            datos = transportistas_ia.fusionar(resultados)
+            if notas_reasignacion:
+                datos['observaciones'] = ' '.join(filter(None, [datos.get('observaciones')] + notas_reasignacion))
 
         print('ocr_acceso_transportista datos=', simplejson.dumps(datos, indent=3))
 
@@ -20658,6 +20970,9 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
 
         errores = self._ocr_validar_id(datos)
 
+        for categoria, falla in fallas:
+            errores.append(f"No se pudieron analizar los documentos de {categoria}: {falla.get('msg')}")
+
         # Validación determinista: si el propio modelo reportó una observación o una
         # confianza no-alta, no confiar en que ya resolvió el conflicto en el campo
         # correspondiente (p.ej. no_sello) — forzar revisión humana en vez de aceptarlo.
@@ -20676,6 +20991,95 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
             }
 
         return {'status_code': datos.get('status_code', 200), 'msg': 'OK', 'data': datos}
+
+    def _transp_ia_ronda(self, grupos, archivos, sources, extra_instructions, model):
+        """
+        Corre un hilo por categoría de `grupos` ({categoria: [índices]}).
+        Regresa ({categoria: [datos]}, [(categoria, error_dict)]).
+        """
+        grupos = {c: idx for c, idx in grupos.items() if idx}
+        resultados, fallas = {}, []
+        if len(grupos) == 1:
+            (categoria, indices), = grupos.items()
+            salidas = [(categoria, self._transp_ia_hilo(categoria, indices, archivos, sources, extra_instructions, model))]
+        else:
+            with ThreadPoolExecutor(max_workers=len(grupos)) as executor:
+                futures = {
+                    submit_with_context(executor, self._transp_ia_hilo, categoria, indices,
+                                        archivos, sources, extra_instructions, model): categoria
+                    for categoria, indices in grupos.items()
+                }
+                salidas = [(futures[f], f.result()) for f in as_completed(futures)]
+        for categoria, (datos, error) in salidas:
+            if error:
+                fallas.append((categoria, error))
+            else:
+                resultados.setdefault(categoria, []).append(datos)
+        return resultados, fallas
+
+    def _transp_ia_hilo(self, categoria, indices, archivos, sources, extra_instructions, model):
+        """
+        Una llamada al modelo con el prompt de `categoria` y solo los archivos
+        `indices`. El modelo numera imagen_1..N dentro del hilo; aquí se pasa
+        a la numeración global para que `fuente` apunte al archivo correcto.
+        Regresa (datos, None) o (None, error_dict).
+        """
+        system, prompt, max_tokens = transportistas_ia.PROMPTS[categoria]
+
+        if extra_instructions:
+            prompt += f"\n\nAdditional instructions: {extra_instructions}"
+
+        hints = {
+            f'imagen_{n+1}': archivos[i]['hint']
+            for n, i in enumerate(indices) if archivos[i]['hint']
+        }
+        if hints:
+            hint_lines = "\n".join(f"- {k}: {v}" for k, v in hints.items())
+            prompt += (
+                "\n\nUser-provided type hints per file (high-confidence priors from the "
+                "person uploading, but still verify against the actual visual content — "
+                "if an image clearly does not match its hint, trust the image and note the "
+                f"discrepancy in `observaciones`):\n{hint_lines}"
+            )
+
+        a_global = {f'imagen_{n+1}': f'imagen_{i+1}' for n, i in enumerate(indices)}
+        print(f'>>> ocr_acceso_transportista [{categoria}] archivos=', list(a_global.values()))
+
+        try:
+            raw_text = self.ai.ocr_general([sources[i] for i in indices], system, prompt,
+                                           model=model, max_tokens=max_tokens)
+        except ValueError as e:
+            return None, {'status_code': 500, 'msg': f'Error al parsear respuesta del modelo: {e}'}
+        except RuntimeError as e:
+            print(f'>>> ocr_acceso_transportista [{categoria}] error OpenRouter:', e)
+            if str(e).startswith(('OpenRouter [429]', 'OpenRouter [502]', 'OpenRouter [503]')):
+                return None, {'status_code': 500, 'msg': (
+                    'El servicio de IA está saturado en este momento; espera unos segundos.'
+                )}
+            return None, {'status_code': 500, 'msg': f'Error al llamar a OpenRouter: {e}'}
+
+        datos = {}
+        if raw_text.get('choices'):
+            choices = raw_text['choices']
+            if isinstance(choices, list) and len(choices) > 0:
+                content = choices[0].get('message', {}).get('content')
+                if content:
+                    datos = content
+        if not isinstance(datos, dict):
+            datos = {}
+
+        print(f'ocr_acceso_transportista [{categoria}] datos=', simplejson.dumps(datos, indent=3))
+
+        def _a_global(fuente):
+            if fuente in a_global:
+                return a_global[fuente]
+            return a_global['imagen_1'] if len(indices) == 1 else None
+
+        for lista in ('documentos_detectados', 'fuera_de_categoria'):
+            for item in datos.get(lista) or []:
+                if isinstance(item, dict):
+                    item['fuente'] = _a_global(item.get('fuente'))
+        return datos, None
 
     #! ============================================
     #! Offline services: sincronizacion CouchDB <-> LinkaForm
@@ -21487,7 +21891,9 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
         if rondin_record and bitacora_response.get('status_code') in [200, 201, 202]:
             try:
                 rondin_record['status'] = 'received'
-                rondin_record['inbox'] = False
+                #! Solo sale del inbox al terminar; en progreso o pausado sigue en la bandeja.
+                if rondin_record.get('status_user') in ('completed', 'cancel'):
+                    rondin_record['inbox'] = False
             except Exception as e:
                 return {
                     'status_code': 409,
@@ -22117,7 +22523,7 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
             areas_formateadas=answers[self.f['areas_del_rondin']],
             data=data
         )
-        if estatus_bitacora_in_couch == 'in_progress':
+        if estatus_bitacora_in_couch in ('in_progress', 'paused'):
             answers[self.f['estatus_del_recorrido']] = 'en_proceso'
         elif estatus_bitacora_in_couch == 'completed':
             answers[self.f['estatus_del_recorrido']] = 'realizado'
@@ -22200,7 +22606,9 @@ class Accesos(ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, N
             res = self.net.patch_forms_answers(metadata)
             if res.get('status_code') == 202:
                 data['status'] = 'received'
-                data['inbox'] = False
+                #! Solo sale del inbox al terminar; en progreso o pausado sigue en la bandeja.
+                if estatus_bitacora_in_couch in ('completed', 'cancel'):
+                    data['inbox'] = False
                 cr_db.save(data)
         return res
 

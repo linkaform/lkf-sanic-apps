@@ -24,6 +24,7 @@ RevisionDocumento en clave10/src/types/contratistas/contratos.ts.
   las relaciones afectadas.
 """
 import re
+from contextlib import nullcontext
 from datetime import datetime
 
 import pytz
@@ -36,6 +37,38 @@ ESTATUS_DOC = ["Por revisar", "Aceptado", "Rechazado", "Vencido"]
 DECISIONES = ["Pendiente", "Aprobado", "Rechazado"]
 ORIGENES = ["Carga", "Carga masiva", "Sesión"]
 MAX_COMENTARIO = 2000
+# 2612-1867: rango del umbral con que la IA aprueba sola (configuración de la cuenta).
+UMBRAL_IA_MIN, UMBRAL_IA_MAX = 70, 95
+
+
+def doc_auto_aprobable(lectura, umbral, hoy, vigencia_fin=None, requerimiento_id=None, propietario_id=None):
+    """¿La lectura de la IA basta para aprobar el documento sin revisión?
+
+    `lectura` es la que hace la cuenta del cliente (nunca la que manda el
+    contratista). Solo con umbral configurado, documento legible, confianza
+    >= umbral, la IA reconoce el mismo requerimiento y el mismo dueño
+    (empleado o empresa) del documento, sin
+    alertas de nivel error (vencido, RFC o registro patronal distinto) y sin
+    vigencia vencida. `hoy` y `vigencia_fin` en ISO (YYYY-MM-DD)."""
+    if not umbral or not isinstance(lectura, dict) or not lectura.get("legible"):
+        return False
+    mapeo = lectura.get("mapeo") if isinstance(lectura.get("mapeo"), dict) else {}
+    if not requerimiento_id or str(mapeo.get("id") or "") != str(requerimiento_id):
+        return False
+    dueno = lectura.get("propietario") if isinstance(lectura.get("propietario"), dict) else {}
+    if not propietario_id or str(dueno.get("id") or "") != str(propietario_id):
+        return False
+    try:
+        confianza = float(lectura.get("confianza") or 0)
+    except (TypeError, ValueError):
+        return False
+    if confianza < umbral:
+        return False
+    if any(isinstance(x, dict) and x.get("nivel") == "error" for x in lectura.get("alertas") or []):
+        return False
+    # Primero la que leyó la IA: la del contratista es captura suya.
+    vfin = str((lectura.get("campos") or {}).get("vigencia_fin") or vigencia_fin or "")[:10]
+    return not (vfin and vfin < hoy)
 
 
 class DocumentosMixin:
@@ -62,7 +95,101 @@ class DocumentosMixin:
         return [{"file_name": archivo.get("name") or archivo["file_url"].rsplit("/", 1)[-1],
                  "file_url": archivo["file_url"]}]
 
-    # ------------------------------------------------------------ estatus
+    # ------------------------------------------------------ umbral de la IA
+
+    def get_umbral_ia(self):
+        """Umbral (70-95) con que la IA aprueba sola los documentos de
+        contratistas en esta cuenta; None = apagado. Vive en la empresa propia."""
+        propia = self.ctr_empresa_propia() if getattr(self, "EMPRESAS_FORM", None) else None
+        campo = self.ctr_f["empresas"].get("ia_umbral_aprobacion")
+        if not propia or not campo:
+            return {"umbral": None}
+        try:
+            umbral = int((propia.get("answers") or {}).get(campo))
+        except (TypeError, ValueError):
+            umbral = None
+        return {"umbral": umbral if umbral and UMBRAL_IA_MIN <= umbral <= UMBRAL_IA_MAX else None}
+
+    def set_umbral_ia(self, umbral):
+        """Guarda el umbral en la empresa propia (None o vacío = apagado)."""
+        if umbral in (None, "", "null"):
+            umbral = None
+        else:
+            try:
+                umbral = int(umbral)
+            except (TypeError, ValueError):
+                self._doc_error("El umbral debe ser un número.")
+            if not UMBRAL_IA_MIN <= umbral <= UMBRAL_IA_MAX:
+                self._doc_error(f"El umbral debe estar entre {UMBRAL_IA_MIN} y {UMBRAL_IA_MAX} %.")
+        propia = self.ctr_empresa_propia() if getattr(self, "EMPRESAS_FORM", None) else None
+        if not propia:
+            self._doc_error("La cuenta no tiene su empresa propia dada de alta en Contratistas.", 409)
+        if self.ctr_empresa_activa_id() != str(propia["_id"]):
+            self._doc_error("Solo la empresa de la cuenta puede cambiar la aprobación automática.", 403)
+        campo = self.ctr_f["empresas"]["ia_umbral_aprobacion"]
+        a = dict(propia.get("answers") or {})
+        if umbral is None:
+            a.pop(campo, None)
+        else:
+            a[campo] = umbral
+        self._ctr_patch(self.EMPRESAS_FORM, str(propia["_id"]), a, "set_umbral_ia")
+        return {"umbral": umbral}
+
+    def aprobar_documento_ia(self, documento_id, candado=None):
+        """Cuenta del cliente: relee el documento con la IA y, si llega al
+        umbral, lo aprueba a nombre de "IA (N %)". La lectura que mandó el
+        contratista no cuenta (la podría editar). Regresa True si aprobó.
+
+        La lectura tarda (10-60 s) y corre sin `candado`; para guardar se
+        vuelve a leer el registro dentro del candado y solo se aprueba si
+        sigue Pendiente con el mismo archivo y las mismas versiones (una
+        revisión manual o una versión nueva de mientras mandan)."""
+        umbral = self.get_umbral_ia()["umbral"]
+        propia = self.ctr_empresa_propia() if umbral else None
+        if not propia or not getattr(self, "ai", None):
+            return False
+        f = self.ctr_f["documentos_de_cumplimiento"]
+        cliente_id = str(propia["_id"])
+
+        def leer():
+            rec = self._ctr_get(self.DOCUMENTOS_FORM, str(documento_id))
+            a = dict((rec or {}).get("answers") or {})
+            mia = next((x for x in a.get(f["aprobaciones"]) or []
+                        if str(x.get(f["aprobacion_cliente_id"]) or "") == cliente_id), None)
+            pendiente = bool(mia) and mia.get(f["aprobacion_decision"]) == opt("Pendiente")
+            archivo = self._ctr_archivo(a.get(f["archivo"]))
+            firma = ((archivo or {}).get("file_url"), len(a.get(f["versiones"]) or []))
+            return a, mia, pendiente, archivo, firma
+
+        a, mia, pendiente, archivo, firma = leer()
+        req_id = str(a.get(f["requerimiento_id"]) or "")
+        empresa_id = str(a.get(f["dueno_empresa_id"]) or "")
+        if not pendiente or not req_id or not archivo or not empresa_id:
+            return False
+        # Dueño esperado: el empleado (Persona) o la empresa contratista.
+        dueno_id = str(a.get(f["dueno_empleado_id"]) or "") or empresa_id
+        lectura = self.analizar_documento(archivo, req_id, dueno_id if dueno_id != empresa_id else None,
+                                          empresa_id=empresa_id)
+        if not doc_auto_aprobable(lectura, umbral, self._ctr_hoy().isoformat(), a.get(f["vigencia_fin"]),
+                                  req_id, dueno_id):
+            return False
+
+        with candado or nullcontext():
+            a, mia, pendiente, _, firma_ahora = leer()
+            if not pendiente or firma_ahora != firma:
+                return False
+            confianza = round(float(lectura.get("confianza") or 0))
+            nueva = {**mia, f["aprobacion_decision"]: opt("Aprobado"),
+                     f["aprobacion_revisor"]: f"IA ({confianza} %)", f["aprobacion_fecha"]: self._doc_ahora()}
+            a[f["aprobaciones"]] = [nueva if x is mia else x for x in a.get(f["aprobaciones"]) or []]
+            estatus = self._doc_estatus(a)
+            a[f["estatus"]] = opt(estatus)
+            versiones = list(a.get(f["versiones"]) or [])
+            if versiones:
+                a[f["versiones"]] = versiones[:-1] + [{**versiones[-1], f["version_estatus"]: opt(estatus)}]
+            self._ctr_patch(self.DOCUMENTOS_FORM, str(documento_id), a, "aprobar_documento_ia")
+        self._doc_recalcular(empresa_id, {cliente_id})
+        return True
 
     def _doc_estatus(self, a):
         f = self.ctr_f["documentos_de_cumplimiento"]
@@ -315,7 +442,8 @@ class DocumentosMixin:
                                     for x in a.get(f["aprobaciones"]) or []]
             # La vigencia es de la versión: no heredar la anterior (si no, un
             # documento nuevo aprobado sale Vencido con la fecha de la v1).
-            for k in ("vigencia_inicio", "vigencia_fin"):
+            # Tampoco la lectura de la IA: es del archivo anterior (2612-1867).
+            for k in ("vigencia_inicio", "vigencia_fin", "lectura_ia"):
                 a.pop(f[k], None)
             a.update(self._doc_datos_in(d))
             if d.get("nombre"):

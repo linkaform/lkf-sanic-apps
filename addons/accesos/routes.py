@@ -755,6 +755,57 @@ async def post_get_reporte_concesionados(request: Request):
     )
     return json({"data": records}, status=200)
 
+@accesos_bp.post("/get_reporte_fallas")
+async def post_get_reporte_fallas(request: Request):
+    # Reporte de fallas de clave10: una fila por falla
+    payload = _ocr_payload(request)
+    records = service.get_reporte_fallas(
+        locations=payload.get("locations") or [],
+        date_from=payload.get("date_from"),
+        date_to=payload.get("date_to"),
+    )
+    return json({"data": records}, status=200)
+
+@accesos_bp.post("/get_reporte_incidencias")
+async def post_get_reporte_incidencias(request: Request):
+    # Reporte de incidencias de clave10: una fila por incidencia
+    payload = _ocr_payload(request)
+    records = service.get_reporte_incidencias(
+        locations=payload.get("locations") or [],
+        date_from=payload.get("date_from"),
+        date_to=payload.get("date_to"),
+    )
+    return json({"data": records}, status=200)
+
+@accesos_bp.post("/get_reporte_accesos")
+async def post_get_reporte_accesos(request: Request):
+    # Reporte de accesos de clave10: una fila por entrada
+    payload = _ocr_payload(request)
+    records = service.get_reporte_accesos(
+        locations=payload.get("locations") or [],
+        date_from=payload.get("date_from"),
+        date_to=payload.get("date_to"),
+    )
+    return json({"data": records}, status=200)
+
+@accesos_bp.post("/get_reporte_acceso_detalle")
+async def post_get_reporte_acceso_detalle(request: Request):
+    payload = _ocr_payload(request)
+    return json({"data": service.get_reporte_acceso_detalle(payload.get("record_id"))}, status=200)
+
+@accesos_bp.post("/corregir_acceso")
+async def post_corregir_acceso(request: Request):
+    # Solo administradores; el servicio valida el rol
+    payload = _ocr_payload(request)
+    res = service.corregir_acceso(
+        record_id=payload.get("record_id"),
+        accion=payload.get("accion"),
+        motivo=payload.get("motivo"),
+        entrada=payload.get("entrada"),
+        salida=payload.get("salida"),
+    )
+    return json({"data": res}, status=200)
+
 @accesos_bp.post("/update_article")
 async def post_update_article(request: Request):
     payload = _ocr_payload(request)
@@ -2378,7 +2429,7 @@ async def post_get_bitac_transportista_records(request: Request):
     allowed_params = [
         "date_from", "date_to", "tipo_de_vehiculo", "proveedor_cliente", "anden_asignado",
         "estatus", "tipo_de_operacion", "conductor", "material", "search",
-        "skip", "limit", "pagination", "facets",
+        "skip", "limit", "pagination", "facets", "locations",
     ]
     filters = {k: payload.get(k) for k in allowed_params if payload.get(k) is not None}
     if filters.get('skip') is not None:
@@ -2465,6 +2516,7 @@ async def post_get_search_counts_transportistas(request: Request):
     response = service.get_search_counts_transportistas(
         date_from=payload.get("date_from"),
         date_to=payload.get("date_to"),
+        locations=payload.get("locations"),
         facets=payload.get("facets", []) or [],
         candidates=payload.get("candidates", []) or [],
     )
@@ -2791,12 +2843,37 @@ async def post_set_estado_cumplimiento(request: Request):
     return json({"data": response}, status=200)
 
 
+_recalculo_general = {"corriendo": False, "tarea": None}
+
+
+async def _recalcular_todo():
+    # to_thread copia el contexto de la tarea: el usuario y el JWT del request siguen
+    # disponibles aunque el request ya haya respondido.
+    try:
+        await asyncio.to_thread(service.recalcular_cumplimiento)
+    except Exception:
+        import traceback
+        traceback.print_exc()
+    finally:
+        _recalculo_general["corriendo"] = False
+
+
 @accesos_bp.post("/cumplimiento/recalcular_cumplimiento")
 async def post_recalcular_cumplimiento(request: Request):
     p = _ocr_payload(request)
-    response = await asyncio.to_thread(
-        service.recalcular_cumplimiento, p.get("contrato_id"), p.get("relacion_id"))
-    return json({"data": response}, status=200)
+    if p.get("contrato_id") or p.get("relacion_id"):
+        response = await asyncio.to_thread(
+            service.recalcular_cumplimiento, p.get("contrato_id"), p.get("relacion_id"))
+        return json({"data": response}, status=200)
+    # Todo lo de mi empresa (corrida diaria) pasa del límite de 60 s de Sanic: se
+    # responde de inmediato y el recálculo sigue atrás. Si ya hay uno corriendo en
+    # este proceso no se lanza otro.
+    ya_corria = _recalculo_general["corriendo"]
+    if not ya_corria:
+        _recalculo_general["corriendo"] = True
+        # Se guarda la referencia para que el recolector no se lleve la tarea a medias.
+        _recalculo_general["tarea"] = asyncio.create_task(_recalcular_todo())
+    return json({"data": {"en_curso": True, "ya_corria": ya_corria}}, status=202)
 
 
 # Cumplimiento documental de Mi Empresa (ME-07-B), mismo script puente.
@@ -3119,6 +3196,29 @@ async def post_get_qr_empleado(request: Request):
     return json({"data": response}, status=200)
 
 
+@accesos_bp.post("/empleados/buscar_qr_caseta")
+async def post_buscar_qr_caseta(request: Request):
+    response = await asyncio.to_thread(service.buscar_qr_caseta, _ocr_payload(request).get("qr_code"))
+    return json({"data": response}, status=200)
+
+
+@accesos_bp.post("/empleados/acceso_empleado")
+async def post_acceso_empleado(request: Request):
+    p = _ocr_payload(request)
+    # Por form-data el booleano llega como texto.
+    autorizar = str(p.get("autorizar") or "").strip().lower() in ("1", "true", "si", "sí")
+    response = await asyncio.to_thread(service.acceso_empleado, p.get("qr_code"), p.get("location"), p.get("area"),
+                                       autorizar, p.get("motivo_autorizacion") or "")
+    return json({"data": response}, status=200)
+
+
+@accesos_bp.post("/empleados/salida_empleado")
+async def post_salida_empleado(request: Request):
+    p = _ocr_payload(request)
+    response = await asyncio.to_thread(service.salida_empleado, p.get("qr_code"), p.get("location"), p.get("area"))
+    return json({"data": response}, status=200)
+
+
 @accesos_bp.post("/empleados/vetar_empleado")
 async def post_vetar_empleado(request: Request):
     p = _ocr_payload(request)
@@ -3244,6 +3344,21 @@ async def post_remover_contrato_empleado(request: Request):
 
 
 # ---------------------------------------------------------------------------
+# Contratistas · umbral de la IA para aprobar documentos (2612-1867). Script puente: configuracion_sdk.py
+# ---------------------------------------------------------------------------
+@accesos_bp.post("/configuracion/get_umbral_ia")
+async def post_get_umbral_ia(request: Request):
+    response = await asyncio.to_thread(service.get_umbral_ia)
+    return json({"data": response}, status=200)
+
+
+@accesos_bp.post("/configuracion/set_umbral_ia")
+async def post_set_umbral_ia(request: Request):
+    response = await asyncio.to_thread(service.set_umbral_ia, _ocr_payload(request).get("umbral"))
+    return json({"data": response}, status=200)
+
+
+# ---------------------------------------------------------------------------
 # Contratistas · Sesiones (CF-03-B). Script puente: configuracion_sdk.py
 # ---------------------------------------------------------------------------
 @accesos_bp.post("/configuracion/list_sesiones")
@@ -3341,7 +3456,8 @@ async def post_face_identify(request: Request):
 @accesos_bp.post("/face/turno")
 async def post_face_turno(request: Request):
     p = _ocr_payload(request)
-    return await _face_call((face_checkin.KEY_KIOSKO,), face_checkin.registrar_turno, p.get("token"), p.get("location"), p.get("area"))
+    return await _face_call((face_checkin.KEY_KIOSKO,), face_checkin.registrar_turno, p.get("token"), p.get("location"), p.get("area"),
+                            p.get("roles"))
 
 
 @accesos_bp.post("/face/detect")

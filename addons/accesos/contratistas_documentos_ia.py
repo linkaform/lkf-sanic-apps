@@ -201,13 +201,15 @@ class DocumentosIAMixin:
 
     # ---------------------------------------------------------------- API
 
-    def analizar_documento(self, archivo, requerimiento_id=None, propietario_id=None, model=None):
+    def analizar_documento(self, archivo, requerimiento_id=None, propietario_id=None, model=None, *,
+                           empresa_id=None):
         """Lee el documento y regresa AnalisisIA (+ extraccion). No guarda nada."""
         if not isinstance(archivo, dict) or not str(archivo.get("file_url") or "").startswith("http"):
             self._dia_error("Falta el archivo (file_url) a analizar.")
         if not self.ai:
             self._dia_error("La IA (OpenRouter) no está configurada en esta cuenta.", 409)
-        mi_empresa = self.ctr_empresa_activa_id()
+        # empresa_id: la cuenta del cliente relee el documento de un contratista (2612-1867).
+        mi_empresa = empresa_id or self.ctr_empresa_activa_id()
         propia = self.ctr_empresa_propia()
         empresa = self._dia_empresa(mi_empresa)
         empleados = self._dia_empleados(mi_empresa, bool(propia) and str(propia["_id"]) == mi_empresa)
@@ -279,7 +281,8 @@ class DocumentosIAMixin:
             if campos.get("vigencia_fin") and campos["vigencia_fin"] < hoy:
                 alertas.append({"nivel": "error", "titulo": "El documento ya venció",
                                 "detalle": f"Su vigencia terminó el {campos['vigencia_fin']}. Sube uno vigente."})
-            dup = self._dia_duplicado(req_id, prop_id, mi_empresa, campos.get("periodo"))
+            # Releída por el cliente (empresa_id): el documento ya existe, no es duplicado.
+            dup = None if empresa_id else self._dia_duplicado(req_id, prop_id, mi_empresa, campos.get("periodo"))
             if dup:
                 alertas.append({"nivel": "aviso", "titulo": "Ya hay un documento para este requerimiento",
                                 "detalle": f"El documento {dup} ya cubre este requerimiento"

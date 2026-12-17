@@ -3464,9 +3464,18 @@ class UsersAdmin(Base):
         if self._one(answers.get(f['status'])) != 'creado' or answers.get(f['link']) \
                 or answers.get(f['token']):
             return {'skipped': True}
-        if not self._one(answers.get(f['user_id'])):
-            self._fail('El registro no tiene Id de Usuario; no se puede activar.')
         record = self._get_user_record(record_id, ('creado',))
+        # Usuario e Id salen del registro GUARDADO, no del payload: la ruta es
+        # llamable y no debe servir para activar a otro usuario.
+        stored = record.get('answers') or {}
+        if stored.get(f['link']) or stored.get(f['token']):
+            return {'skipped': True}
+        user_id = self._one(stored.get(f['user_id']))
+        if not user_id:
+            self._fail('El registro no tiene Id de Usuario; no se puede activar.')
+        # El usuario nace inactivo en LinkaForm: se activa ANTES de marcar el
+        # registro, así un fallo lo deja en 'creado' y no corre la fase 2.
+        self._activate_lkf_user(self._one(stored.get(f['username'])), user_id)
         res = self.lkf_api.patch_multi_record(
             answers={f['status']: 'activado'},
             form_id=record['form_id'], record_id=[str(record_id)])
@@ -3474,6 +3483,31 @@ class UsersAdmin(Base):
             self._fail('El usuario se creó pero no se pudo marcar como activado: '
                        + self._detail(res), 500)
         return {'status': 'activado'}
+
+    def _activate_lkf_user(self, username, user_id):
+        """ Activa el usuario en LinkaForm, como UserActivation.set_user_password.
+        activate_user responde 202 al activar y 400 si ya estaba activo, pero
+        también cuando la activación falla: el 400 se confirma con is_active. """
+        if not username:
+            self._fail('El registro no tiene Username; no se puede activar.')
+        res = self.lkf_api.activate_user(username)
+        code = res.get('status_code') if isinstance(res, dict) else None
+        if code in (200, 201, 202):
+            return
+        if code == 400:
+            try:
+                user = self.lkf_api.get_user_by_id(int(user_id))
+            except Exception as e:
+                print('activate_with_password: no se pudo consultar al usuario', user_id, type(e).__name__)
+                user = None
+            if isinstance(user, list):
+                user = user[0] if user else {}
+            # Solo cuenta si es el mismo usuario que se intentó activar.
+            if isinstance(user, dict) and user.get('is_active') \
+                    and user.get('username', username) == username:
+                return
+        self._fail(f'El usuario {username} se creó pero no se pudo activar en LinkaForm: '
+                   + self._detail(res), 500)
 
     @property
     def conf_accesos_form(self):

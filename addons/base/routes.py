@@ -125,6 +125,7 @@ async def post_create_user(request: Request):
         phone=p.get('phone', ''), role=p.get('role', ''),
         empleado=p.get('empleado', ''), empleado_nombre=p.get('empleado_nombre', ''),
         timezone=p.get('timezone', ''), language=p.get('language', ''),
+        password=p.get('password', ''),
     )
     return json({"data": response}, status=200)
 
@@ -169,7 +170,11 @@ async def post_activate_with_password(request: Request):
 @base_bp.post("/create_users")
 async def post_create_users(request: Request):
     p = _payload(request)
-    response = users_admin_service.create_users(
+    # Igual que create_user: cada fila espera el workflow, que vuelve a llamar a
+    # sanic (create_user_account). Sincrono congela el event loop y esa llamada se
+    # queda esperando al mismo worker.
+    response = await asyncio.to_thread(
+        users_admin_service.create_users,
         rows=p.get("rows", []), create_employee=bool(p.get("create_employee", False)))
     return json({"data": response}, status=200)
 
