@@ -38,6 +38,9 @@ print('account_id', account_id)
 CUSTOM_MODULE_PATHS = [
     ACCOUNT_SCRIPTS_DIR.format(account_id),
     f'/srv/lkf-sanic-app/app/modules/accesos/items/scripts/CLASS_NAME',
+    # Desarrollo local: la clase de Tareas de la cuenta (operaciones_service.py) que el stack monta
+    # en modules/. En produccion la trae la carpeta de scripts de la cuenta (primera ruta).
+    '/srv/lkf-sanic-app/modules/operaciones/items/scripts/CLASS_NAME',
     '/usr/local/lib/python3.12/site-packages/lkf_addons',
 ]
 

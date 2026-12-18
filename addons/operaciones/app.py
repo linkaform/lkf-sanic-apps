@@ -101,12 +101,19 @@ class Tareas(Base):
     ROL_FIELD = '6a46f2730fc4d03a90da2209'
     ADMIN_FIELD = '6b1b8c369fde6f79787f40c9'
     ADMIN_YES = 'si'
+    # Opcionales en cada renglón de rol: el tipo de tarea y la ubicación (bloque del catálogo Ubicaciones
+    # Salidas, con solo su campo Ubicación) donde aplica. Vacíos = todos los tipos / todas las ubicaciones.
+    ROLE_TYPE_FIELD = '6b1b8c369fde6f79787f40cd'
+    ROLE_LOCATION_FIELD = '6b1b8c369fde6f79787f40cf'
     # Form Configuración de Tareas, grupo "Tipos habilitados" (spec 013): un renglón por tipo de
     # solicitud que la cuenta ofrece, con su responsable por defecto (bloque del catálogo empleados,
     # cuyos subcampos son employee_fields) y su prioridad por defecto.
     CONFIG_TYPES_GROUP = '6b1b8c369fde6f79787f40ca'
     CONFIG_TYPE_FIELD = '6b1b8c369fde6f79787f40cb'
     CONFIG_PRIORITY_FIELD = '6b1b8c369fde6f79787f40cc'
+    # Ubicación opcional del renglón (bloque del catálogo Áreas de las ubicaciones, con solo su campo
+    # Ubicación): vacía = renglón genérico; con valor, solo aplica a esa ubicación.
+    CONFIG_LOCATION_FIELD = '663e5c57f5b8a7ce8211ed0b'
     # Form Configuración de Menús (base): usuario, elementos asignados y su key.
     menu_fields = {
         'user_id': '638a9a99616398d2e392a9f5',
@@ -269,6 +276,10 @@ class Tareas(Base):
         return (self.lkm.catalog_id('rol') or {}).get('obj_id')
 
     @property
+    def ubicaciones_salidas_obj_id(self):
+        return (self.lkm.catalog_id('ubicaciones_salidas') or {}).get('obj_id')
+
+    @property
     def menus_obj_id(self):
         return (self.lkm.catalog_id('elementos_menu') or {}).get('obj_id')
 
@@ -406,22 +417,75 @@ class Tareas(Base):
                                   {'answers': 1}, sort=[('_id', -1)])
         return (record or {}).get('answers') or {}
 
+    def _config_records_answers(self):
+        """ Respuestas de todos los registros de Configuración de Tareas, del más reciente al más
+        antiguo. Los renglones de "Tipos habilitados" se juntan de todos (ver _types_enabled). """
+        form = self.config_form
+        if not form:
+            return []
+        records = self.cr.find({'form_id': form, 'deleted_at': {'$exists': False}},
+                               {'answers': 1}).sort('_id', -1)
+        return [(r or {}).get('answers') or {} for r in records]
+
+    def _config_role_rules(self):
+        """ Reglas de "Roles supervisores" de todos los registros de Configuración de Tareas: una por
+        (rol, tipo, ubicación), la del registro más reciente que la tenga. Cada una:
+        {'role', 'type', 'location', 'admin'} con el rol y la ubicación sin acentos ni mayúsculas;
+        tipo y ubicación vacíos = aplica a todos. Todo renglón es un rol supervisor; los de
+        Administrador = Sí son además administradores, pero solo donde aplica el renglón. """
+        rules, seen = [], set()
+        for answers in self._config_records_answers():
+            for item in answers.get(self.CONFIG_ROLES_GROUP) or []:
+                item = item if isinstance(item, dict) else {}
+                block = item.get(self.roles_obj_id) or {}
+                role = self._one(block.get(self.ROL_FIELD)) if isinstance(block, dict) else ''
+                if not role:
+                    continue
+                place = item.get(self.ubicaciones_salidas_obj_id)
+                place = self._one(place.get(self.ROLE_LOCATION_FIELD)) if isinstance(place, dict) else ''
+                key = (self._norm(role), str(self._one(item.get(self.ROLE_TYPE_FIELD)) or '').strip(),
+                       self._norm(place))
+                if key in seen:
+                    continue
+                seen.add(key)
+                rules.append({'role': key[0], 'type': key[1], 'location': key[2],
+                              'admin': self._norm(self._one(item.get(self.ADMIN_FIELD))) == self.ADMIN_YES})
+        return rules
+
     def _config_roles(self):
-        """ Roles de Configuración de Tareas (el registro más reciente de la cuenta), sin acentos
-        ni mayúsculas, como (supervisores, administradores). Todo renglón es un rol supervisor; los
-        que traen Administrador = Sí son además administradores. Sin registro: ninguno. """
-        group = self._config_answers().get(self.CONFIG_ROLES_GROUP) or []
-        supervisors, admins = set(), set()
-        for item in group:
-            item = item if isinstance(item, dict) else {}
-            block = item.get(self.roles_obj_id) or {}
-            role = self._one(block.get(self.ROL_FIELD)) if isinstance(block, dict) else ''
-            if not role:
+        """ Los roles de la configuración, sin acentos ni mayúsculas, como (supervisores,
+        administradores), sin distinguir tipo ni ubicación: quién tiene algún renglón y quién alguno con
+        Administrador = Sí. Para saber qué aplica a una tarea concreta, ver _applicable_rules. Sin
+        registro: ninguno. """
+        rules = self._config_role_rules()
+        return ({r['role'] for r in rules}, {r['role'] for r in rules if r['admin']})
+
+    @classmethod
+    def _actor_rules(cls, actor):
+        """ Las reglas de rol de quien llama. Un actor sin ellas se toma por una regla general según sus
+        marcas de supervisor y administrador. """
+        rules = actor.get('rules')
+        if rules is None:
+            rules = [{'role': '', 'type': '', 'location': '', 'admin': bool(actor.get('is_admin'))}] \
+                if actor.get('is_supervisor') else []
+        return rules
+
+    @classmethod
+    def _applicable_rules(cls, actor, type_=None, location=None):
+        """ De las reglas de rol de quien llama, las que rigen para una tarea de ese tipo en esa
+        ubicación. Por cada rol suyo manda la regla más específica que aplica: la del tipo y la
+        ubicación, si no, la del tipo sin ubicación, si no, la de la ubicación sin tipo y, al
+        final, la general; así un renglón de un rol en una ubicación gana sobre el del mismo rol sin
+        ubicación. Sin tipo (type_ None) no se filtra por tipo. """
+        place = cls._norm(location)
+        chosen = {}
+        for r in cls._actor_rules(actor):
+            if not ((type_ is None or r['type'] in ('', type_)) and r['location'] in ('', place)):
                 continue
-            supervisors.add(self._norm(role))
-            if self._norm(self._one(item.get(self.ADMIN_FIELD))) == self.ADMIN_YES:
-                admins.add(self._norm(role))
-        return supervisors, admins
+            rank = (bool(r['type']), bool(r['location']))
+            if r['role'] not in chosen or rank > chosen[r['role']][0]:
+                chosen[r['role']] = (rank, r)
+        return [r for _, r in chosen.values()]
 
     def _supervisor_roles(self):
         """ Roles que Configuración de Tareas marca como supervisor (los administradores incluidos). """
@@ -434,22 +498,46 @@ class Tareas(Base):
         configuración, permisos del solicitante y cierre con informe. """
         return isinstance(type_, str) and bool((self.TYPE_REGISTRY.get(type_) or {}).get('request'))
 
+    def _row_location(self, item):
+        """ Ubicación de un renglón de "Tipos habilitados"; '' si no trae (renglón genérico). """
+        block = item.get(self.areas_obj_id)
+        return str(self._one(block.get(self.CONFIG_LOCATION_FIELD))).strip() if isinstance(block, dict) else ''
+
     def _types_enabled(self):
         """ Tipos de solicitud que la cuenta habilitó en Configuración de Tareas (grupo "Tipos
-        habilitados" del registro más reciente): {tipo: {'responsible': {user_id, name},
-        'priority'}}. Sin registro o sin renglones, ninguno: la cuenta solo ofrece los tipos base.
-        Un renglón de un tipo que no es de solicitud, o repetido (manda el primero), no cuenta; una
-        prioridad vacía o desconocida queda en Media. """
-        enabled = {}
-        for item in self._config_answers().get(self.CONFIG_TYPES_GROUP) or []:
-            item = item if isinstance(item, dict) else {}
-            type_ = self._one(item.get(self.CONFIG_TYPE_FIELD))
-            if not self._is_request(type_) or type_ in enabled:
-                continue
-            priority = self._one(item.get(self.CONFIG_PRIORITY_FIELD))
-            enabled[type_] = {'responsible': self._responsible(item),
-                              'priority': priority if priority in dict(self.PRIORITIES) else 'media'}
+        habilitados"): {tipo: {'responsible': {user_id, name}, 'priority', 'locations': {ubicación:
+        {'responsible', 'priority'}}}}. Los renglones se juntan de todos los registros de la
+        configuración; para cada (tipo, ubicación) manda el del registro más reciente que lo tenga, de modo
+        que borrar un tipo del último registro cae al anterior. Un renglón sin ubicación es genérico
+        (la raíz); con ubicación solo aplica a esa (`locations`, solo si hay). Un tipo que solo tiene
+        renglones con ubicación no tiene raíz: se resuelve con _setup_for. Sin renglones, ninguno: la
+        cuenta solo ofrece los tipos base. Un renglón de un tipo que no es de solicitud, o repetido, no
+        cuenta; una prioridad vacía o desconocida queda en Media. """
+        enabled, seen = {}, set()
+        for answers in self._config_records_answers():
+            for item in answers.get(self.CONFIG_TYPES_GROUP) or []:
+                item = item if isinstance(item, dict) else {}
+                type_ = self._one(item.get(self.CONFIG_TYPE_FIELD))
+                location = self._row_location(item)
+                if not self._is_request(type_) or (type_, location) in seen:
+                    continue
+                seen.add((type_, location))
+                priority = self._one(item.get(self.CONFIG_PRIORITY_FIELD))
+                setup = {'responsible': self._responsible(item),
+                         'priority': priority if priority in dict(self.PRIORITIES) else 'media'}
+                entry = enabled.setdefault(type_, {})
+                if location:
+                    entry.setdefault('locations', {})[location] = setup
+                else:
+                    entry.update(setup)
         return enabled
+
+    @staticmethod
+    def _setup_for(entry, location):
+        """ El renglón de un tipo que rige en esa ubicación: el de la ubicación y, si no hay, el
+        genérico (sin ubicación). None si el tipo no está habilitado ahí. """
+        return (entry.get('locations') or {}).get(location) or (
+            {'responsible': entry['responsible'], 'priority': entry['priority']} if 'responsible' in entry else None)
 
     def _offered_types(self, enabled=None):
         """ Tipos con los que se puede dar de alta una tarea: los base, que toda cuenta ofrece, y los
@@ -488,12 +576,14 @@ class Tareas(Base):
             user_id=uid, username=(self.user or {}).get('username'))
         roles = self.Employee.get_roles_usuario(uid)
         mine = {self._norm(r) for r in roles}
-        supervisor_roles, admin_roles = self._config_roles()
-        admin = bool(mine & admin_roles)
-        # Los administradores son renglones de la misma lista (ver _config_roles): también supervisan.
-        supervisor = bool(mine & supervisor_roles)
-        return {'user_id': uid, 'roles': roles, 'is_admin': admin, 'is_supervisor': supervisor,
-                'locations': sorted(permisos), 'scope': self._scope(permisos, all_areas=admin)}
+        rules = [r for r in self._config_role_rules() if r['role'] in mine]
+        # Los administradores son renglones de la misma lista (ver _config_role_rules): también supervisan.
+        # is_admin / is_supervisor dicen si lo es en algún lugar; si lo es en una tarea concreta depende de
+        # su tipo y su ubicación (ver _supervision). El alcance no lleva el límite de áreas del
+        # administrador: se le quita tarea por tarea.
+        return {'user_id': uid, 'roles': roles, 'rules': rules,
+                'is_admin': any(r['admin'] for r in rules), 'is_supervisor': bool(rules),
+                'locations': sorted(permisos), 'scope': self._scope(permisos)}
 
     @staticmethod
     def _scope(permisos, all_areas=False):
@@ -513,15 +603,20 @@ class Tareas(Base):
             }
         return scope
 
-    @staticmethod
-    def _supervision(actor, location, area):
+    @classmethod
+    def _supervision(cls, actor, location, area, type_=None):
         """ Cómo supervisa quien llama un lugar: 'write' (la ve y actúa), 'read' (solo la ve) o
         None (no la supervisa). Con áreas limitadas solo entran esas áreas, y una tarea sin área
         solo entra en las ubicaciones sin límite de áreas. """
         if not actor['is_supervisor'] or not location:
             return None
+        rules = cls._applicable_rules(actor, type_, location)
+        if not rules:
+            return None
         scope = actor['scope'].get(location)
-        if scope is None or (scope['areas'] is not None and area not in scope['areas']):
+        # El administrador de esa tarea (por su tipo y ubicación) no tiene límite de áreas.
+        admin = any(r['admin'] for r in rules)
+        if scope is None or (scope['areas'] is not None and not admin and area not in scope['areas']):
             return None
         return 'write' if scope['write'] else 'read'
 
@@ -530,7 +625,8 @@ class Tareas(Base):
         supervisor: la supervisa y puede actuar. viewer: la supervisa con permiso de solo lectura. """
         a = record.get('answers') or {}
         place = self._place(a)
-        mode = self._supervision(actor, place['location'], place['area'])
+        mode = self._supervision(actor, place['location'], place['area'],
+                                 a.get(self.fields['type']) or 'tarea')
         return {
             'creator': record.get('created_by_id') == actor['user_id'],
             'executor': self._responsible(a)['user_id'] == actor['user_id'],
@@ -730,14 +826,41 @@ class Tareas(Base):
 
     def _supervised_clauses(self, actor):
         """ Lo que le toca a un supervisor: las tareas de las ubicaciones sin límite de áreas y,
-        de cada ubicación con áreas limitadas, solo las de esas áreas (una sin área no entra). """
+        de cada ubicación con áreas limitadas, solo las de esas áreas (una sin área no entra). Una regla
+        de rol con tipo solo cubre ese tipo; con ubicación, solo esa; y la de administrador no tiene
+        límite de áreas en lo que cubre. """
         scope = actor['scope']
-        whole = sorted(location for location, s in scope.items() if s['areas'] is None)
-        clauses = [{self._loc_path(): {'$in': whole}}] if whole else []
+        every = set(self.TYPE_REGISTRY)
+        type_path = f"answers.{self.fields['type']}"
+
+        def with_types(clause, types):
+            if types == every:
+                return clause
+            clause = dict(clause)
+            if 'tarea' in types:  # una tarea sin tipo guardado es una Tarea
+                clause['$or'] = [{type_path: {'$in': sorted(types)}}, {type_path: {'$exists': False}}]
+            else:
+                clause[type_path] = {'$in': sorted(types)}
+            return clause
+
+        whole, limited = {}, []
         for location in sorted(scope):
-            areas = scope[location]['areas']
-            if areas:
-                clauses.append({self._loc_path(): location, self._area_path(): {'$in': areas}})
+            admin_types, sup_types = set(), set()
+            for type_ in every:
+                applies = self._applicable_rules(actor, type_, location)
+                if applies:
+                    (admin_types if any(r['admin'] for r in applies) else sup_types).add(type_)
+            for types, areas in ((admin_types, None), (sup_types, scope[location]['areas'])):
+                if not types:
+                    continue
+                if areas is None:
+                    whole.setdefault(frozenset(types), []).append(location)
+                elif areas:
+                    limited.append((location, frozenset(types), areas))
+        clauses = [with_types({self._loc_path(): {'$in': locations}}, set(types))
+                   for types, locations in sorted(whole.items(), key=lambda kv: sorted(kv[0]))]
+        clauses += [with_types({self._loc_path(): location, self._area_path(): {'$in': areas}}, set(types))
+                    for location, types, areas in limited]
         return clauses
 
     def _request_types(self):
@@ -1095,7 +1218,9 @@ class Tareas(Base):
         in_use = lambda path: [str(v) for v in self.cr.distinct(path, visible) if v]
         if requests_only:
             defaults = {s['responsible']['user_id']: s['responsible']['name']
-                        for s in enabled.values() if s['responsible']['user_id']}
+                        for e in enabled.values()
+                        for s in [e, *(e.get('locations') or {}).values()]
+                        if (s.get('responsible') or {}).get('user_id')}
             people = [{'value': str(uid), 'label': name} for uid, name in sorted(defaults.items(), key=lambda p: p[1].lower())]
         else:
             people = [{'value': str(e['user_id']), 'label': e['name']} for e in self._employees()]
@@ -1183,8 +1308,15 @@ class Tareas(Base):
             fields.append(item)
         option = {'value': key, 'label': label, 'request': meta['request'], 'fields': fields}
         if meta['request'] and actor['is_supervisor']:
-            setup = enabled[key]
-            option['defaults'] = {'priority': setup['priority'], 'responsible': setup['responsible']}
+            entry = enabled[key]
+            generic = self._setup_for(entry, '')
+            if generic:
+                option['defaults'] = {'priority': generic['priority'], 'responsible': generic['responsible']}
+            if entry.get('locations'):
+                # Lo que rige en cada ubicación con renglón propio; el modal toma el de la que se elige.
+                option['defaults_by_location'] = {
+                    loc: {'priority': st['priority'], 'responsible': st['responsible']}
+                    for loc, st in entry['locations'].items()}
         return option
 
     def get_tarea_options(self):
@@ -1526,25 +1658,31 @@ class Tareas(Base):
             if self._valid_text(title, 'El título'):
                 self._fail('El título de una solicitud lo arma el sistema con sus datos: no lo envíes.')
             actor = self._actor()
-            manages = actor['is_supervisor']
             extra = self._valid_extra(type_, extra)
             location, area = self._valid_place(location, area)
             if location not in actor['locations']:
                 self._fail(f'La ubicación "{location}" no está en tu registro de Configuración de áreas y '
                            'empleados: pide que te la asignen.', 403)
             title = self._derive_title(type_, extra, location)
+            # Supervisor de esta solicitud: algún rol suyo aplica a su tipo y a la oficina elegida.
+            manages = bool(self._applicable_rules(actor, type_, location))
+            setup = self._setup_for(enabled[type_], location)
+            if not setup:
+                self._fail(f'El tipo "{self.TYPE_REGISTRY[type_]["label"]}" no está habilitado para la ubicación '
+                           f'"{location}". Pide a un administrador que lo habilite en Configuración de Tareas > '
+                           'Tipos habilitados.')
             if manages and responsible not in (None, '', [], {}):
                 emp = self._valid_responsible(responsible)
             else:
-                emp = self._default_responsible(type_, enabled[type_])
+                emp = self._default_responsible(type_, setup)
             description = self._valid_text(description, 'La descripción', required=True)
             if manages:
                 specialty = self._valid_specialty(specialty)
                 root_cause = self._valid_text(root_cause, 'La causa raíz')
                 due_date = self._valid_datetime(due_date)
-                priority = self._valid_priority(priority) if priority else enabled[type_]['priority']
+                priority = self._valid_priority(priority) if priority else setup['priority']
             else:
-                specialty, root_cause, due_date, priority = '', '', '', enabled[type_]['priority']
+                specialty, root_cause, due_date, priority = '', '', '', setup['priority']
         else:
             if extra:
                 self._fail('Los datos de una solicitud no aplican a este tipo de tarea.')
