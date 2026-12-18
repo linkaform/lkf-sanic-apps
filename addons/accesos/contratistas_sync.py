@@ -34,6 +34,7 @@ import hashlib
 import json
 import os
 import threading
+import time
 
 import requests
 from bson import ObjectId
@@ -118,9 +119,27 @@ def _juntar_comentarios(f, mios, llegan):
 
 
 class SyncError(Exception):
-    def __init__(self, msg, res=None):
+    """`status`: código HTTP con el que respondió la otra cuenta (None si no
+    hubo respuesta HTTP). `red`: no hubo respuesta (error de red o timeout)."""
+
+    def __init__(self, msg, res=None, status=None, red=False):
         super().__init__(msg)
         self.res = res
+        self.status = status
+        self.red = red
+
+
+# Esperas antes de cada reintento de una sync en fondo (hasta 3 reintentos):
+# 2.5 min de espera más lo que tarde cada intento (hasta 180 s si es timeout).
+# La cola persistente va con el cron de 2612-1865.
+ESPERAS_REINTENTO = (5, 30, 120)
+
+
+def _reintentable(e):
+    """Solo se reintenta lo pasajero: la otra cuenta no respondió o respondió
+    con 5xx. Un 4xx (la otra cuenta lo rechazó) o un error de aquí no cambia
+    por volver a intentarlo."""
+    return isinstance(e, SyncError) and (e.red or (e.status or 0) >= 500)
 
 
 # ------------------------------------------------------------------ cifrado
@@ -244,12 +263,15 @@ class LlamadaRemota:
 
     def _login(self):
         if not self._jwt:
-            r = requests.post(f"{self.base}/infosync/user_admin/login/",
-                              json={"username": self.username, "api_key": self.api_key}, timeout=60)
-            j = r.json() if r.content else {}
+            r = self._http(requests.post, f"{self.base}/infosync/user_admin/login/",
+                           json={"username": self.username, "api_key": self.api_key}, timeout=60)
+            try:
+                j = r.json() if r.content else {}
+            except ValueError:
+                j = {}
             if r.status_code != 200 or not j.get("jwt"):
                 raise SyncError(f"La cuenta {self.cuenta} no dejó entrar al usuario {self.username} "
-                                f"(HTTP {r.status_code}, code {j.get('code')})")
+                                f"(HTTP {r.status_code}, code {j.get('code')})", status=r.status_code)
             self._jwt = j["jwt"]
             self._user_id = ((j.get("user") or {}).get("id"))
         return self._jwt
@@ -259,14 +281,26 @@ class LlamadaRemota:
         id). Solo aparece si allá nos lo compartieron."""
         if not self._script_id:
             jwt = self._login()
-            r = requests.get(f"{self.base}/infosync/user_admin/{self._user_id}/scripts/?limit=0",
-                             headers={"Authorization": f"Bearer {jwt}"}, timeout=60)
+            r = self._http(requests.get, f"{self.base}/infosync/user_admin/{self._user_id}/scripts/?limit=0",
+                           headers={"Authorization": f"Bearer {jwt}"}, timeout=60)
+            if r.status_code >= 500:
+                raise SyncError(f"La cuenta {self.cuenta} no respondió la lista de scripts (HTTP {r.status_code})",
+                                status=r.status_code)
             for o in (r.json() if r.status_code == 200 else {}).get("objects", []):
                 if o.get("name") == SCRIPT_SYNC:
                     self._script_id = o.get("id")
             if not self._script_id:
-                raise SyncError(f"La cuenta {self.cuenta} no tiene {SCRIPT_SYNC} compartido con {self.username}")
+                raise SyncError(f"La cuenta {self.cuenta} no tiene {SCRIPT_SYNC} compartido con {self.username}",
+                                status=r.status_code)
         return self._script_id
+
+    def _http(self, metodo, url, **kw):
+        """requests.get/post; si la otra cuenta no responde (red o timeout) sale
+        como SyncError(red=True) para que la sync en fondo lo reintente."""
+        try:
+            return metodo(url, **kw)
+        except (requests.ConnectionError, requests.Timeout) as e:
+            raise SyncError(f"La cuenta {self.cuenta} no respondió: {e}", red=True)
 
     def llamar(self, op, payload):
         jwt = self._login()
@@ -276,13 +310,14 @@ class LlamadaRemota:
         else:
             url, body = f"{self.base}/infosync/scripts/run/", {"script_id": self._id_del_script()}
         body.update({"option": op, **payload})
-        r = requests.post(url, json=body, headers={"Authorization": f"Bearer {jwt}"}, timeout=180)
+        r = self._http(requests.post, url, json=body, headers={"Authorization": f"Bearer {jwt}"}, timeout=180)
         try:
             j = r.json()
         except ValueError:
             j = {}
         if r.status_code >= 400 or not j.get("success", True) or j.get("error"):
-            raise SyncError(f"La cuenta {self.cuenta} rechazó {op}: {detalle_error(j, r.text)[:400]}", j)
+            raise SyncError(f"La cuenta {self.cuenta} rechazó {op}: {detalle_error(j, r.text)[:400]}", j,
+                            status=r.status_code)
         data = ((j.get("response") or {}).get("data")) if "response" in j else j.get("data")
         if isinstance(data, dict) and data.get("error"):  # opción que el script no conoce
             raise SyncError(f"La cuenta {self.cuenta} rechazó {op}: {str(data['error'])[:300]}", j)
@@ -551,21 +586,36 @@ class SyncContratosMixin:
             # El cliente explica su decisión en el hilo (comment_documento).
             "comentarios": a.get(f["comentarios"]) or []})
 
-    def _sync_seguro(self, fn, *args, **kw):
-        try:
-            return fn(*args, **kw)
-        except Exception as e:  # noqa: BLE001
-            print(f"[sync] {fn.__name__}{args} no se pudo mandar: {e}")
-            return {"error": str(e)[:300]}
+    def _sync_seguro(self, fn, *args, reintentos=False, **kw):
+        """Corre fn sin dejar que un error de la otra cuenta tumbe al que llama.
+        Con `reintentos` (solo desde _sync_en_fondo, que ya va en su hilo) los
+        errores pasajeros se reintentan con ESPERAS_REINTENTO; en línea es un
+        solo intento para no bloquear el request."""
+        esperas = ESPERAS_REINTENTO if reintentos else ()
+        total = len(esperas) + 1
+        for n in range(1, total + 1):
+            try:
+                return fn(*args, **kw)
+            except Exception as e:  # noqa: BLE001
+                if n < total and _reintentable(e):
+                    print(f"[sync] {fn.__name__}{args} falló, reintento {n}/{len(esperas)} "
+                          f"en {esperas[n - 1]} s: {e}")
+                    time.sleep(esperas[n - 1])
+                    continue
+                fin = " (sin más reintentos)" if n > 1 else ""
+                print(f"[sync] {fn.__name__}{args} no se pudo mandar{fin}: {e}")
+                return {"error": str(e)[:300]}
 
     def _sync_en_fondo(self, *pasos):
         """Corre los pasos (fn, args, kw) en un hilo, en orden y uno a la vez
-        entre requests. Igual que antes, si la otra cuenta falla solo queda en
-        el log (los reintentos siguen pendientes)."""
+        entre requests. Si la otra cuenta no responde o responde 5xx, cada paso
+        se reintenta (ESPERAS_REINTENTO) con la fila tomada, para no perder el
+        orden: mientras, las demás syncs del proceso esperan (2.5 min más lo
+        que tarden los intentos). Si aun así falla, solo queda en el log."""
         def correr():
             with _SYNC_FILA:
                 for fn, args, kw in pasos:
-                    self._sync_seguro(fn, *args, **kw)
+                    self._sync_seguro(fn, *args, reintentos=True, **kw)
 
         threading.Thread(target=correr, daemon=True).start()
 

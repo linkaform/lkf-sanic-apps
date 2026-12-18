@@ -6176,6 +6176,14 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
 
     def get_filters_in_and_out(self):
         profiles  = self.get_profiles()
+        # 2612-1869: la entrada de un empleado de contratista se guarda con
+        # perfil "Contratista"; no es un perfil de visita, pero sí se filtra.
+        # Solo en cuentas con contratistas: sin eso el find_one recorre toda la bitácora.
+        # Igual que filters.py de modules.
+        if "Contratista" not in profiles and self.lkm.form_id('contratos_de_servicio', 'id') and self.cr.find_one({
+                "deleted_at": {"$exists": False}, "form_id": self.BITACORA_ACCESOS,
+                f"answers.{self.PASE_ENTRADA_OBJ_ID}.{self.mf['nombre_perfil']}": "Contratista"}, {"_id": 1}):
+            profiles = list(profiles) + ["Contratista"]
         estatus   = self.get_in_and_out_status()
         employees = self.get_employees_names()
         return [
@@ -19374,6 +19382,36 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
             self.LKFException({'title': 'Error al actualizar información del transportista', 'msg': res})
         return res
 
+    def _validar_ubicacion_bitac_transportista(self, record_id, ubicacion, area):
+        """
+        Valida el cambio de ubicación/área de una visita de transportista
+        (detalle web, 2612-1872). Solo revisa lo que cambia respecto a lo
+        guardado, para no bloquear a quien edita otra cosa del lugar (andén):
+        - la ubicación nueva debe estar en las ubicaciones con escritura del
+          usuario (configuracion_areas_y_empleados; un rol administrativo pasa);
+        - el área debe pertenecer a esa ubicación.
+        """
+        cat = self.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID
+        actual = self.cr.find_one(
+            {'_id': ObjectId(record_id), 'form_id': self.BITACORA_TRANSPORTISTAS, 'deleted_at': {'$exists': False}},
+            {f'answers.{cat}': 1},
+        ) or {}
+        lugar = actual.get('answers', {}).get(cat, {}) or {}
+        ubicacion_actual = self.unlist(lugar.get(self.mf['ubicacion'], '')) or ''
+        area_actual = self.unlist(lugar.get(self.mf['nombre_area'], '')) or ''
+
+        cambio_ubicacion = ubicacion != ubicacion_actual
+        if cambio_ubicacion:
+            if not ubicacion:
+                raise self.LKFException({'title': 'Ubicación requerida', 'msg': 'Selecciona la ubicación de la visita.', 'status_code': 400})
+            permisos = self.get_areas_modulo([ubicacion], con_permisos=True)
+            if ubicacion not in permisos.get('ubicaciones_escritura', []):
+                raise self.LKFException({'title': 'Sin permiso', 'msg': f'No tienes permiso para mover la visita a la ubicación {ubicacion}.', 'status_code': 403})
+
+        if area and (cambio_ubicacion or area != area_actual):
+            if area not in self.get_location_data(ubicacion).get('areas', []):
+                raise self.LKFException({'title': 'Área inválida', 'msg': f'El área {area} no pertenece a la ubicación {ubicacion}.', 'status_code': 400})
+
     def save_bitac_transportista_record(self, record_id, data):
         f = self.bitacora_transportista_fields
         answers = {}
@@ -19408,6 +19446,27 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
                 f['proveedor_cliente']:     embarque.get('proveedor_cliente', ''),
                 f['orden_de_compra']:       embarque.get('no_orden_compra', ''),
             })
+
+        # Datos del chofer: los edita el detalle web (2612-1872) y los llena la
+        # IA. Solo se escriben las llaves que vienen, para no vaciar las demás.
+        conductor = data.get('conductor') or {}
+        for key, field in (('nombre', 'conductor'), ('celular', 'telefono_conductor'), ('no_licencia', 'num_licencia')):
+            if key in conductor:
+                answers[f[field]] = conductor.get(key) or ''
+
+        if 'linea' in data:
+            answers[f['empresa_transportista']] = data.get('linea') or ''
+
+        # Ubicación + área (mismo catálogo que escribe create_visit_transportista).
+        # Cambiarla mueve la visita de caseta y de configuración de inspecciones.
+        if 'ubicacion' in data or 'area' in data:
+            ubicacion = data.get('ubicacion') or ''
+            area = data.get('area') or ''
+            self._validar_ubicacion_bitac_transportista(record_id, ubicacion, area)
+            answers[self.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID] = {
+                self.mf['ubicacion']: ubicacion,
+                self.mf['nombre_area']: area,
+            }
 
         # contenedores y remolques van al mismo grupo
         remolques    = data.get('remolques', []) or []
