@@ -175,6 +175,9 @@ class RegistroMixin:
         estatus = "Vencido" if fin < hoy else ("Por vencer" if fin - hoy <= timedelta(days=DIAS_REPSE_POR_VENCER)
                                                else "Vigente")
         out = {f["repse_folio"]: folio, f["repse_fin"]: fin.isoformat(), f["repse_estatus"]: opt(estatus)}
+        ingreso = str(repse.get("folio_ingreso") or "").strip()
+        if ingreso:
+            out[f["repse_ingreso"]] = ingreso
         if ini:
             out[f["repse_inicio"]] = ini.isoformat()
         actividades = [a for a in repse.get("actividades") or [] if isinstance(a, dict)]
@@ -357,6 +360,7 @@ class RegistroMixin:
                                 "detalle": f"Su vigencia terminó el {fin.isoformat()}."})
             out["repse"] = {
                 "folio": str(ia.get("folio") or "").strip() or None,
+                "folio_ingreso": str(ia.get("folio_ingreso") or "").strip() or None,
                 "inicio": ini.isoformat() if ini else None, "fin": fin.isoformat() if fin else None,
                 "meses_restantes": max(0, meses) if meses is not None else None,
                 "actividades": [{"clave": str(a.get("clave") or "").strip(), "descripcion": str(a.get("descripcion") or "").strip()}
@@ -397,7 +401,7 @@ LECTURA_COMUN = (
 )
 LECTURA_PROMPTS = {
     "REPSE": LECTURA_COMUN + (
-        '"folio": "número de registro REPSE", "inicio": "YYYY-MM-DD (fecha de registro o inicio de vigencia)", '
+        '"folio": "número de registro REPSE", "folio_ingreso": "folio de ingreso de la solicitud ante la STPS o null", "inicio": "YYYY-MM-DD (fecha de registro o inicio de vigencia)", '
         '"fin": "YYYY-MM-DD (vencimiento del registro)", "representante_legal": "... o null", '
         '"actividades": [{"clave": "...", "descripcion": "..."}] (actividades autorizadas ante la STPS)'),
     "CSF": LECTURA_COMUN + (

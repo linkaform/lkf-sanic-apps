@@ -157,8 +157,9 @@ class SesionesMixin:
     # ---------------------------------------------------------------- API
 
     def list_sesiones(self, tipo=None, modalidad=None, estatus=None, desde=None, hasta=None, search=None,
-                      limit=25, offset=0):
-        """Orden: en curso, programadas, resto. `conteo` = chips de filtros."""
+                      limit=25, offset=0, empleado_id=None):
+        """Orden: en curso, programadas, resto. `conteo` = chips de filtros.
+        `empleado_id`: solo las sesiones donde ese empleado está inscrito."""
         if not self.SESIONES_FORM:
             return {"items": [], "total": 0, "conteo": {}}
         f = self.ctr_f["sesiones_de_capacitacion"]
@@ -166,6 +167,8 @@ class SesionesMixin:
         if search and search.strip():
             rx = {"$regex": re.escape(search.strip()), "$options": "i"}
             match["$or"] = [{f"answers.{f[k]}": rx} for k in ("nombre", "descripcion", "instructor")]
+        if empleado_id:
+            match[f"answers.{f['participantes']}.{f['participante_id']}"] = str(empleado_id)
         items = [self.ses_out(r) for r in self._ctr_find(self.SESIONES_FORM, match,
                                                          sort=[(f"answers.{f['fecha_inicio']}", 1)])]
         if desde:

@@ -27,12 +27,13 @@ EDITABLES = ("razon_social", "rfc", "objeto_social", "domicilio_fiscal")
 def repse_out(f, a, hoy):
     """REPSE de un registro de Empresas con estatus, días y % transcurrido."""
     folio = a.get(f["repse_folio"]) or ""
+    ingreso = a.get(f["repse_ingreso"]) or ""
     ini, fin = _fecha(a.get(f["repse_inicio"])), _fecha(a.get(f["repse_fin"]))
     if not folio or not fin:
-        return {"folio": folio, "inicio": ini.isoformat() if ini else "", "fin": fin.isoformat() if fin else "",
+        return {"folio": folio, "folio_ingreso": ingreso, "inicio": ini.isoformat() if ini else "", "fin": fin.isoformat() if fin else "",
                 "estatus": "Sin REPSE", "dias_restantes": 0}
     dias = (fin - hoy).days
-    out = {"folio": folio, "inicio": ini.isoformat() if ini else "", "fin": fin.isoformat(),
+    out = {"folio": folio, "folio_ingreso": ingreso, "inicio": ini.isoformat() if ini else "", "fin": fin.isoformat(),
            "estatus": "Vencido" if dias < 0 else "Por vencer" if dias <= DIAS_REPSE_POR_VENCER else "Vigente",
            "dias_restantes": dias}
     if ini and fin > ini:

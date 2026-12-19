@@ -3366,7 +3366,8 @@ async def post_list_sesiones(request: Request):
     p = _ocr_payload(request)
     response = service.list_sesiones(
         tipo=p.get("tipo"), modalidad=p.get("modalidad"), estatus=p.get("estatus"), desde=p.get("desde"),
-        hasta=p.get("hasta"), search=p.get("search"), limit=p.get("limit", 25), offset=p.get("offset", 0))
+        hasta=p.get("hasta"), search=p.get("search"), limit=p.get("limit", 25), offset=p.get("offset", 0),
+        empleado_id=p.get("empleado_id"))
     return json({"data": response}, status=200)
 
 
