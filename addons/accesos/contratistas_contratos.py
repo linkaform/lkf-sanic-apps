@@ -37,6 +37,7 @@ MESES = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto
          "Septiembre", "Octubre", "Noviembre", "Diciembre"]
 ESTATUS = ["Activo", "Por vencer", "En documentación", "Vencido", "Pausado", "Cancelado", "Pendiente"]
 ESTATUS_MANUAL = ["Pausado", "Cancelado"]
+ESTATUS_RELACION = ["Activo", "Inactivo"]
 # Pendiente lo pone la sincronización entre cuentas y solo lo quita aceptar_contrato.
 ESTATUS_MANUAL_TODOS = ESTATUS_MANUAL + ["Pendiente"]
 ESTATUS_UBICACION = ["Activa", "En apertura", "Inactiva"]
@@ -581,7 +582,21 @@ class ContratosMixin:
         rows = self._ctr_find(self.CONTRATOS_FORM, match, sort=[("created_at", -1)],
                               skip=max(0, _int(offset)), limit=limit)
         cache = {}
-        return {"items": [self.ctr_contrato_out(r, cache) for r in rows], "total": total}
+        items = [self.ctr_contrato_out(r, cache) for r in rows]
+        actividad = self._ctr_estatus_relaciones([c["relacion"] for c in items])
+        for c in items:
+            c["relacion_estatus"] = actividad.get(c["relacion"], "Activo")
+        return {"items": items, "total": total}
+
+    def _ctr_estatus_relaciones(self, relacion_ids):
+        """{relacion_id: "Activo" | "Inactivo"} en una sola consulta. Sin relación: Activo."""
+        oids = {ObjectId(i) for i in relacion_ids if i and ObjectId.is_valid(i)}
+        if not oids or not self.RELACIONES_FORM:
+            return {}
+        fr = self.ctr_f["relaciones_entre_empresas"]
+        rows = self._ctr_find(self.RELACIONES_FORM, {"_id": {"$in": list(oids)}})
+        return {str(r["_id"]): label(ESTATUS_RELACION, (r.get("answers") or {}).get(fr["estatus"])) or "Activo"
+                for r in rows}
 
     def get_contrato(self, contrato_id):
         return self.ctr_contrato_out(self._ctr_contrato_visible(contrato_id))

@@ -29,11 +29,10 @@ Spec: clave10-sdk/specs/relaciones/relaciones-001-modelo-de-datos.md.
 """
 import re
 
-from .contratistas_contratos import _int, _num, label, opt
+from .contratistas_contratos import ESTATUS_RELACION, _int, _num, label, opt
 from .contratistas_empresa import repse_out
 
 DIRECCIONES = ("clientes", "contratistas")
-ESTATUS_RELACION = ["Activo", "Inactivo"]
 NIVEL_MAX = 3
 # Estatus de contrato que no impiden desactivar la relación.
 CONTRATO_NO_VIGENTE = ("Pausado", "Cancelado", "Vencido")
