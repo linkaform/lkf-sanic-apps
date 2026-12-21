@@ -48,7 +48,7 @@ Requerimientos de la cuenta (elige el que el documento cumple; usa su id tal cua
 
 Propietarios posibles (empresa y empleados; usa su id solo si el documento los nombra):
 {propietarios}
-{esperado}
+{esperado}{criterios}
 Responde con este JSON:
 {{
   "legible": true|false,
@@ -57,6 +57,7 @@ Responde con este JSON:
   "confianza": 0-100,
   "nombre_sugerido": "nombre corto para guardar el documento",
   "requerimiento": {{"id": "id de la lista o null", "confianza": 0-100}},
+  "criterios": [{{"cumple": true|false|null, "motivo": "por qué, en una frase corta"}}] (uno por criterio, en el mismo orden; [] si no hay criterios),
   "propietario": {{"id": "id de la lista o null", "tipo": "Empresa|Persona", "nombre": "...", "rfc": "...",
                    "curp": "...", "confianza": 0-100}},
   "campos": {{
@@ -94,6 +95,14 @@ def _conf(v):
         return 0
 
 
+def _criterio(x):
+    """Respuesta del modelo para un criterio: cumple True/False/None y su motivo."""
+    x = x if isinstance(x, dict) else {}
+    cumple = x.get("cumple")
+    return {"cumple": cumple if isinstance(cumple, bool) else None,
+            "motivo": str(x.get("motivo") or "").strip()[:300]}
+
+
 def _iso(v):
     d = _fecha(v)
     return d.isoformat() if d else None
@@ -114,7 +123,9 @@ class DocumentosIAMixin:
         rows = self._ctr_find(self.REQUERIMIENTOS_FORM, {f"answers.{f['estatus']}": {"$ne": opt("Inactivo")}},
                               limit=MAX_REQUERIMIENTOS)
         return [{"id": str(r["_id"]), "nombre": (r.get("answers") or {}).get(f["nombre"]) or "",
-                 "ambito": label(AMBITOS, (r.get("answers") or {}).get(f["ambito"])) or "Empresa"} for r in rows]
+                 "ambito": label(AMBITOS, (r.get("answers") or {}).get(f["ambito"])) or "Empresa",
+                 "criterios": [c.get(f["criterio"]) for c in (r.get("answers") or {}).get(f["criterios"]) or []
+                               if str(c.get(f["criterio"]) or "").strip()]} for r in rows]
 
     def _dia_empresa(self, empresa_id):
         f = self.ctr_f["empresas"]
@@ -221,17 +232,23 @@ class DocumentosIAMixin:
             esperado += f"\nSe espera que cumpla el requerimiento {requerimiento_id} ({req_por_id[requerimiento_id]['nombre']}).\n"
         if propietario_id:
             esperado += f"Se espera que el propietario sea {propietario_id}.\n"
+        # Criterios de revisión del requerimiento esperado: los define cada cliente.
+        criterios = req_por_id[requerimiento_id]["criterios"] if requerimiento_id in req_por_id else []
+        texto_criterios = ("\nCriterios de revisión (di si el documento cumple cada uno; null si no se puede saber):\n"
+                           + "\n".join(f"{i + 1}. {c}" for i, c in enumerate(criterios)) + "\n") if criterios else ""
         prompt = PROMPT.format(
             requerimientos="\n".join(f"- {r['id']}: {r['nombre']} (ámbito {r['ambito']})" for r in reqs) or "- (ninguno)",
             # Sin RFC ni CURP: el back los empata exactos y así el modelo no los copia.
             propietarios="\n".join([f"- {empresa['id']}: {empresa['razon_social']} (Empresa)"]
                                    + [f"- {e['id']}: {e['nombre']} (Persona)" for e in empleados]),
-            esperado=esperado, tipos=", ".join(TIPOS_DOCUMENTO))
+            esperado=esperado, criterios=texto_criterios, tipos=", ".join(TIPOS_DOCUMENTO))
         try:
             ia = self._dia_llamar(archivo, prompt, model)
         except Exception as e:  # noqa: BLE001
             self._dia_error(f"No se pudo leer el documento con IA: {str(e)[:300]}", 502)
-        ia = ia if isinstance(ia, dict) else {}
+        if not isinstance(ia, dict) or "legible" not in ia:
+            # Falla del modelo, no del documento: no se le dice al contratista que no se lee.
+            self._dia_error("La IA no regresó una lectura válida; intenta de nuevo.", 502)
 
         legible = bool(ia.get("legible"))
         campos_ia = ia.get("campos") if isinstance(ia.get("campos"), dict) else {}
@@ -239,6 +256,9 @@ class DocumentosIAMixin:
         req_conf = _conf((ia.get("requerimiento") or {}).get("confianza")) if req_id in req_por_id else 0
         req_id = req_id if req_id in req_por_id else None
         prop_id, prop_conf = self._dia_propietario(ia.get("propietario"), empresa, empleados)
+        resp_crit = ia.get("criterios") if isinstance(ia.get("criterios"), list) else []
+        criterios_out = [{"texto": c, **_criterio(resp_crit[i] if i < len(resp_crit) else None)}
+                         for i, c in enumerate(criterios)] if legible else []
         campos = {k: v for k, v in {
             "vigencia_inicio": _iso(campos_ia.get("vigencia_inicio")),
             "vigencia_fin": _iso(campos_ia.get("vigencia_fin")),
@@ -278,6 +298,10 @@ class DocumentosIAMixin:
                     alerta["accion"] = {"tipo": "usar_valor", "etiqueta": f"Usar {cercano}", "campo": "registro",
                                         "valor": cercano}
                 alertas.append(alerta)
+            for c in criterios_out:
+                if c["cumple"] is False:
+                    alertas.append({"nivel": "aviso", "titulo": f"No cumple: {c['texto']}",
+                                    "detalle": c["motivo"] or "El documento no cumple este criterio de revisión."})
             if campos.get("vigencia_fin") and campos["vigencia_fin"] < hoy:
                 alertas.append({"nivel": "error", "titulo": "El documento ya venció",
                                 "detalle": f"Su vigencia terminó el {campos['vigencia_fin']}. Sube uno vigente."})
@@ -298,6 +322,9 @@ class DocumentosIAMixin:
             "nombre_sugerido": (ia.get("nombre_sugerido") or "") if legible else "",
             "mapeo": {"id": req_id, "confianza": req_conf},
             "propietario": {"id": prop_id, "confianza": prop_conf},
+            "criterios": criterios_out,
+            # ¿El requerimiento esperado iba en la lista del prompt? Si no, la IA no podía elegirlo.
+            "esperado_en_lista": bool(requerimiento_id) and requerimiento_id in req_por_id,
             "campos": campos,
             "alertas": alertas,
             "extraccion": ia.get("extraccion") if isinstance(ia.get("extraccion"), dict) and legible else {},

@@ -41,34 +41,59 @@ MAX_COMENTARIO = 2000
 UMBRAL_IA_MIN, UMBRAL_IA_MAX = 70, 95
 
 
-def doc_auto_aprobable(lectura, umbral, hoy, vigencia_fin=None, requerimiento_id=None, propietario_id=None):
-    """¿La lectura de la IA basta para aprobar el documento sin revisión?
+def _num(v):
+    try:
+        return float(v or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def doc_auto_decision(lectura, umbral, hoy, vigencia_fin=None, requerimiento_id=None, propietario_id=None):
+    """Qué decide la IA con su lectura: (decision, motivo).
 
     `lectura` es la que hace la cuenta del cliente (nunca la que manda el
-    contratista). Solo con umbral configurado, documento legible, confianza
-    >= umbral, la IA reconoce el mismo requerimiento y el mismo dueño
-    (empleado o empresa) del documento, sin
-    alertas de nivel error (vencido, RFC o registro patronal distinto) y sin
-    vigencia vencida. `hoy` y `vigencia_fin` en ISO (YYYY-MM-DD)."""
-    if not umbral or not isinstance(lectura, dict) or not lectura.get("legible"):
-        return False
+    contratista). Sin umbral no decide nada (None, ""). Rechaza solo cuando
+    está segura (confianza >= umbral): ilegible, otro requerimiento, otro
+    dueño, vencido o un criterio del requerimiento que no se cumple. Lo dudoso
+    (confianza baja, requerimiento o dueño sin reconocer, alertas de RFC o
+    registro patronal, criterio sin respuesta) queda Pendiente con su motivo,
+    para el revisor. `hoy` y `vigencia_fin` en ISO (YYYY-MM-DD)."""
+    if not umbral or not isinstance(lectura, dict):
+        return None, ""
+    if not lectura.get("legible"):
+        return "Rechazado", "No se pudo leer el documento. Sube un archivo más nítido y completo."
+    if _num(lectura.get("confianza")) < umbral:
+        return "Pendiente", f"Confianza de la lectura menor al {umbral:g} % configurado."
     mapeo = lectura.get("mapeo") if isinstance(lectura.get("mapeo"), dict) else {}
-    if not requerimiento_id or str(mapeo.get("id") or "") != str(requerimiento_id):
-        return False
+    if not mapeo.get("id"):
+        return "Pendiente", "No se reconoció qué requerimiento cumple el documento."
+    if not requerimiento_id or str(mapeo["id"]) != str(requerimiento_id):
+        if _num(mapeo.get("confianza")) < umbral or lectura.get("esperado_en_lista") is False:
+            return "Pendiente", "El documento parece ser de otro requerimiento, sin certeza."
+        return "Rechazado", "El documento no corresponde al requerimiento que se pide."
     dueno = lectura.get("propietario") if isinstance(lectura.get("propietario"), dict) else {}
-    if not propietario_id or str(dueno.get("id") or "") != str(propietario_id):
-        return False
-    try:
-        confianza = float(lectura.get("confianza") or 0)
-    except (TypeError, ValueError):
-        return False
-    if confianza < umbral:
-        return False
-    if any(isinstance(x, dict) and x.get("nivel") == "error" for x in lectura.get("alertas") or []):
-        return False
+    if not dueno.get("id"):
+        return "Pendiente", "No se reconoció a quién pertenece el documento."
+    if not propietario_id or str(dueno["id"]) != str(propietario_id):
+        if _num(dueno.get("confianza")) < umbral:
+            return "Pendiente", "El documento parece ser de otra persona o empresa, sin certeza."
+        return "Rechazado", "El documento es de otra persona o empresa."
     # Primero la que leyó la IA: la del contratista es captura suya.
     vfin = str((lectura.get("campos") or {}).get("vigencia_fin") or vigencia_fin or "")[:10]
-    return not (vfin and vfin < hoy)
+    if vfin and vfin < hoy:
+        return "Rechazado", f"El documento venció el {vfin}."
+    criterios = [c for c in lectura.get("criterios") or [] if isinstance(c, dict)]
+    no_cumple = [c for c in criterios if c.get("cumple") is False]
+    if no_cumple:
+        return "Rechazado", " ".join(f"No cumple: {c.get('texto') or 'criterio'}"
+                                     + (f" ({c['motivo']})." if c.get("motivo") else ".") for c in no_cumple)
+    errores = [x for x in lectura.get("alertas") or [] if isinstance(x, dict) and x.get("nivel") == "error"]
+    if errores:
+        return "Pendiente", " ".join(f"{x.get('titulo') or 'Alerta'}." for x in errores)
+    sin_respuesta = [c for c in criterios if c.get("cumple") is None]
+    if sin_respuesta:
+        return "Pendiente", "No se pudo confirmar: " + "; ".join(c.get("texto") or "criterio" for c in sin_respuesta) + "."
+    return "Aprobado", ""
 
 
 class DocumentosMixin:
@@ -136,9 +161,11 @@ class DocumentosMixin:
         return {"umbral": umbral}
 
     def aprobar_documento_ia(self, documento_id, candado=None):
-        """Cuenta del cliente: relee el documento con la IA y, si llega al
-        umbral, lo aprueba a nombre de "IA (N %)". La lectura que mandó el
-        contratista no cuenta (la podría editar). Regresa True si aprobó.
+        """Cuenta del cliente: relee el documento con la IA y guarda su decisión
+        (doc_auto_decision) a nombre de "IA (N %)": Aprobado, Rechazado con
+        motivo, o Pendiente con el motivo para el revisor. La lectura que mandó
+        el contratista no cuenta (la podría editar). Regresa la decisión
+        guardada o None.
 
         La lectura tarda (10-60 s) y corre sin `candado`; para guardar se
         vuelve a leer el registro dentro del candado y solo se aprueba si
@@ -147,7 +174,7 @@ class DocumentosMixin:
         umbral = self.get_umbral_ia()["umbral"]
         propia = self.ctr_empresa_propia() if umbral else None
         if not propia or not getattr(self, "ai", None):
-            return False
+            return None
         f = self.ctr_f["documentos_de_cumplimiento"]
         cliente_id = str(propia["_id"])
 
@@ -165,31 +192,41 @@ class DocumentosMixin:
         req_id = str(a.get(f["requerimiento_id"]) or "")
         empresa_id = str(a.get(f["dueno_empresa_id"]) or "")
         if not pendiente or not req_id or not archivo or not empresa_id:
-            return False
+            return None
         # Dueño esperado: el empleado (Persona) o la empresa contratista.
         dueno_id = str(a.get(f["dueno_empleado_id"]) or "") or empresa_id
         lectura = self.analizar_documento(archivo, req_id, dueno_id if dueno_id != empresa_id else None,
                                           empresa_id=empresa_id)
-        if not doc_auto_aprobable(lectura, umbral, self._ctr_hoy().isoformat(), a.get(f["vigencia_fin"]),
-                                  req_id, dueno_id):
-            return False
+        decision, motivo = doc_auto_decision(lectura, umbral, self._ctr_hoy().isoformat(), a.get(f["vigencia_fin"]),
+                                             req_id, dueno_id)
+        if not decision:
+            return None
 
         with candado or nullcontext():
             a, mia, pendiente, _, firma_ahora = leer()
             if not pendiente or firma_ahora != firma:
-                return False
-            confianza = round(float(lectura.get("confianza") or 0))
-            nueva = {**mia, f["aprobacion_decision"]: opt("Aprobado"),
+                return None
+            confianza = round(_num(lectura.get("confianza")))
+            # Pendiente también se guarda: el revisor ve por qué la IA no decidió.
+            nueva = {**mia, f["aprobacion_decision"]: opt(decision),
                      f["aprobacion_revisor"]: f"IA ({confianza} %)", f["aprobacion_fecha"]: self._doc_ahora()}
+            nueva.pop(f["aprobacion_motivo"], None)
+            if motivo:
+                nueva[f["aprobacion_motivo"]] = motivo
             a[f["aprobaciones"]] = [nueva if x is mia else x for x in a.get(f["aprobaciones"]) or []]
             estatus = self._doc_estatus(a)
             a[f["estatus"]] = opt(estatus)
             versiones = list(a.get(f["versiones"]) or [])
             if versiones:
-                a[f["versiones"]] = versiones[:-1] + [{**versiones[-1], f["version_estatus"]: opt(estatus)}]
+                # Igual que review_documento: el rechazo deja su motivo en la versión.
+                ultima = {**versiones[-1], f["version_estatus"]: opt(estatus)}
+                if decision == "Rechazado":
+                    ultima[f["version_motivo_rechazo"]] = motivo
+                a[f["versiones"]] = versiones[:-1] + [ultima]
             self._ctr_patch(self.DOCUMENTOS_FORM, str(documento_id), a, "aprobar_documento_ia")
-        self._doc_recalcular(empresa_id, {cliente_id})
-        return True
+        if decision != "Pendiente":
+            self._doc_recalcular(empresa_id, {cliente_id})
+        return decision
 
     def _doc_estatus(self, a):
         f = self.ctr_f["documentos_de_cumplimiento"]
@@ -263,9 +300,11 @@ class DocumentosMixin:
         out["resumen_aprobacion"] = {"aprobados": decs.count("Aprobado"), "rechazados": decs.count("Rechazado"),
                                      "pendientes": decs.count("Pendiente"), "total": len(decs)}
         if mi_empresa:
-            mia = [x["decision"] for x in out["aprobaciones"] if x["cliente"]["id"] == mi_empresa]
+            mia = [x for x in out["aprobaciones"] if x["cliente"]["id"] == mi_empresa]
             if mia:
-                out["mi_decision"] = mia[0]
+                out["mi_decision"] = mia[0]["decision"]
+                # Con revisor y motivo: el front marca lo que decidió la IA ("IA (N %)").
+                out["mi_aprobacion"] = {k: v for k, v in mia[0].items() if k != "cliente"}
         if a.get(f["periodo_clave"]):
             out["periodo"] = {"clave": a[f["periodo_clave"]], "inicio": a.get(f["periodo_inicio"]) or "",
                               "fin": a.get(f["periodo_fin"]) or ""}
