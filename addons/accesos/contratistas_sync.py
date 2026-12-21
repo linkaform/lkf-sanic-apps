@@ -580,6 +580,11 @@ class SyncContratosMixin:
                            if str(x.get(f["aprobacion_cliente_id"]) or "") == mia), None)
         if not aprobacion:
             return None
+        from .contratistas_documentos import DECISIONES
+        if label(DECISIONES, aprobacion.get(f["aprobacion_decision"])) == "Pendiente":
+            # La nota que dejó la IA al no decidir es solo para el revisor del cliente.
+            aprobacion = {k: v for k, v in aprobacion.items()
+                          if k not in (f["aprobacion_revisor"], f["aprobacion_motivo"], f["aprobacion_fecha"])}
         return self.sync_llamar(con, "decision_documento", {
             "documento_id": str(documento_id), "aprobacion": aprobacion,
             "version": len(a.get(f["versiones"]) or []),
@@ -626,7 +631,8 @@ class SyncContratosMixin:
 
     def aprobar_documento_ia_y_avisar(self, documento_id):
         # Lee sin la fila; guarda y avisa dentro de ella, como las demás syncs.
-        if self.aprobar_documento_ia(documento_id, candado=_SYNC_FILA):
+        # Pendiente se queda en el cliente: solo regresa lo que ya se decidió.
+        if self.aprobar_documento_ia(documento_id, candado=_SYNC_FILA) in ("Aprobado", "Rechazado"):
             with _SYNC_FILA:
                 self.sync_decision_documento(str(documento_id))
 
