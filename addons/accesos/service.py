@@ -15886,6 +15886,9 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
         # patch reemplaza el registro completo.
         if 'asignado_a_id' not in data_incidences and antes.get('asignado_a_id'):
             data_incidences = {**data_incidences, 'asignado_a_id': antes['asignado_a_id']}
+        # Igual con los tags; para quitarlos todos se manda la lista vacía.
+        if 'tags' not in data_incidences and antes.get('tags'):
+            data_incidences = {**data_incidences, 'tags': antes['tags']}
         answers = {}
         # answers[self.incidence_fields['estatus']]="abierto"
         for key, value in data_incidences.items():
