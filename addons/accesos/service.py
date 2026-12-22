@@ -10822,6 +10822,25 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
             return {'$literal': True}
         return {'$eq': ['$created_by_id', self.user.get('user_id')]}
 
+    def get_tags_incidencias(self):
+        """ Tags que la cuenta ofrece al capturar una incidencia (Configuración
+        Módulo Seguridad, "Tags de incidencias"). Vacío = la cuenta no los usa. """
+        conf = self.conf_modulo_seguridad
+        registros = self.format_cr(self.cr.aggregate([
+            {'$match': {'deleted_at': {'$exists': False}, 'form_id': self.CONF_MODULO_SEGURIDAD}},
+            {'$sort': {'updated_at': -1}},
+            {'$limit': 1},
+            {'$project': {'_id': 0, 'tags_incidencias': f"$answers.{conf['grupo_tags_incidencias']}"}},
+        ]))
+        tags = []
+        for registro in registros:
+            for renglon in registro.get('tags_incidencias') or []:
+                # format_cr puede cambiar el field_id por su nombre.
+                tag = str(renglon.get('tag_incidencia') or renglon.get(conf['tag_incidencia']) or '').strip()
+                if tag and tag not in tags:
+                    tags.append(tag)
+        return tags
+
     def catalogo_usuarios_incidencias(self):
         """ Usuarios que se pueden asignar a una incidencia (catálogo Usuarios), por nombre. """
         usuarios = []
@@ -15867,6 +15886,9 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
         # patch reemplaza el registro completo.
         if 'asignado_a_id' not in data_incidences and antes.get('asignado_a_id'):
             data_incidences = {**data_incidences, 'asignado_a_id': antes['asignado_a_id']}
+        # Igual con los tags; para quitarlos todos se manda la lista vacía.
+        if 'tags' not in data_incidences and antes.get('tags'):
+            data_incidences = {**data_incidences, 'tags': antes['tags']}
         answers = {}
         # answers[self.incidence_fields['estatus']]="abierto"
         for key, value in data_incidences.items():
