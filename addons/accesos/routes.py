@@ -2843,19 +2843,32 @@ async def post_set_estado_cumplimiento(request: Request):
     return json({"data": response}, status=200)
 
 
-_recalculo_general = {"corriendo": False, "tarea": None}
+_en_fondo = {"corriendo": False, "tarea": None}
 
 
-async def _recalcular_todo():
-    # to_thread copia el contexto de la tarea: el usuario y el JWT del request siguen
-    # disponibles aunque el request ya haya respondido.
-    try:
-        await asyncio.to_thread(service.recalcular_cumplimiento)
-    except Exception:
-        import traceback
-        traceback.print_exc()
-    finally:
-        _recalculo_general["corriendo"] = False
+def _lanzar_en_fondo(fn):
+    """Corre `fn` en un hilo sin esperar y responde 202: pasa del límite de 60 s de
+    Sanic. El recálculo general y las tareas diarias comparten el candado para no
+    recalcular lo mismo a la vez (por proceso)."""
+    async def correr():
+        # to_thread copia el contexto de la tarea: el usuario y el JWT del request
+        # siguen disponibles aunque el request ya haya respondido.
+        try:
+            await asyncio.to_thread(fn)
+        except Exception:
+            import traceback
+            traceback.print_exc()
+        finally:
+            _en_fondo["corriendo"] = False
+
+    ya_corria = _en_fondo["corriendo"]
+    if ya_corria:
+        print(f"[en_fondo] {fn.__name__} omitida: ya había una corrida", flush=True)
+    else:
+        _en_fondo["corriendo"] = True
+        # Se guarda la referencia para que el recolector no se lleve la tarea a medias.
+        _en_fondo["tarea"] = asyncio.create_task(correr())
+    return json({"data": {"en_curso": True, "ya_corria": ya_corria}}, status=202)
 
 
 @accesos_bp.post("/cumplimiento/recalcular_cumplimiento")
@@ -2865,15 +2878,13 @@ async def post_recalcular_cumplimiento(request: Request):
         response = await asyncio.to_thread(
             service.recalcular_cumplimiento, p.get("contrato_id"), p.get("relacion_id"))
         return json({"data": response}, status=200)
-    # Todo lo de mi empresa (corrida diaria) pasa del límite de 60 s de Sanic: se
-    # responde de inmediato y el recálculo sigue atrás. Si ya hay uno corriendo en
-    # este proceso no se lanza otro.
-    ya_corria = _recalculo_general["corriendo"]
-    if not ya_corria:
-        _recalculo_general["corriendo"] = True
-        # Se guarda la referencia para que el recolector no se lleve la tarea a medias.
-        _recalculo_general["tarea"] = asyncio.create_task(_recalcular_todo())
-    return json({"data": {"en_curso": True, "ya_corria": ya_corria}}, status=202)
+    return _lanzar_en_fondo(service.recalcular_cumplimiento)
+
+
+# Proceso diario de la cuenta (2612-1865). Script puente: tareas_diarias_sdk.py
+@accesos_bp.post("/tareas_diarias")
+async def post_tareas_diarias(request: Request):
+    return _lanzar_en_fondo(service.correr_tareas_diarias)
 
 
 # Cumplimiento documental de Mi Empresa (ME-07-B), mismo script puente.
