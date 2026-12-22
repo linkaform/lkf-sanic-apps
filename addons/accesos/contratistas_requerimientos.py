@@ -314,7 +314,7 @@ class RequerimientosMixin:
             filas = self._ctr_find(self.CUMPLIMIENTO_FORM, {f"answers.{fcu['requerimiento_id']}": str(requerimiento_id),
                                                             f"answers.{fcu['relacion_id']}": {"$in": mis_rel}},
                                    sort=[(f"answers.{fcu['periodo_inicio']}", 1)])
-            for x in filas:
+            for x in self.cum_filas_que_cuentan(filas):
                 fila = self.cum_fila_out(x)
                 sujetos.append({"tipo": fila["sujeto"]["tipo"],
                                 "sujeto": fila["sujeto"].get("empleado") or fila["sujeto"].get("equipo") or fila["sujeto"]["empresa"],

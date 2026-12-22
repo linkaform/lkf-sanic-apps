@@ -16,11 +16,16 @@ requerimientos").
 - Periodos: único / por vigencia = una fila "unico"; por periodo = los
   periodos del año en curso dentro de la vigencia del sujeto (o los de su
   primer año, si el contrato empieza en un año futuro).
+- Cambio de año: las filas de años anteriores se conservan y se siguen
+  actualizando (diciembre vence en enero). Lo que quedó sin resolver sigue
+  contando en los % y el estatus; lo resuelto queda como historial.
 - Sincroniza por diferencia: crea lo nuevo, actualiza lo que cambió y borra
   lo que ya no aplica (renglón o empleado quitado, contrato cancelado).
 - Recalcula los % y el estatus del contrato, y el % de la relación.
 """
 from datetime import date
+
+from bson import ObjectId
 
 from .contratistas_contratos import ESTATUS, MESES, _fecha, _ids, _int, label, opt
 
@@ -193,15 +198,17 @@ class CumplimientoMixin:
             return "Rechazado", doc
         if decision == "Aprobado":
             vfin = a.get(f["vigencia_fin"])
-            if vfin and str(vfin)[:10] < hoy:
+            # Lo de un año anterior se juzga al cierre de ese año: que el documento
+            # venza después no deja pendiente lo que ya se cumplió.
+            if vfin and str(vfin)[:10] < min(hoy, f"{p['fin'][:4]}-12-31"):
                 return "Vencido", doc
             return ("En ceros" if a.get(f["en_ceros"]) == opt("Sí") else "Cumplido"), doc
         return "Por revisar", doc
 
     # ------------------------------------------------------ filas deseadas
 
-    def _cum_filas_contrato(self, rec, cache):
-        """Filas que exige el contrato hoy (sin estado aún)."""
+    def _cum_filas_contrato(self, rec, cache, anio=None):
+        """Filas que exige el contrato hoy, o las de `anio` (sin estado aún)."""
         fc = self.ctr_f["contratos_de_servicio"]
         a = rec.get("answers") or {}
         if a.get(fc["estatus_manual"]) == opt("Cancelado"):
@@ -211,7 +218,7 @@ class CumplimientoMixin:
             return []
         # Un contrato que empieza en un año futuro pide desde ya los periodos
         # de su primer año (salen Por transcurrir / En plazo).
-        anio = max(self._ctr_hoy().year, ini.year)
+        anio = anio or max(self._ctr_hoy().year, ini.year)
         y0, y1 = date(anio, 1, 1), date(anio, 12, 31)
         base = {
             "relacion": {"id": str(a.get(fc["relacion_id"]) or ""), "nombre": a.get(fc["relacion"]) or ""},
@@ -262,13 +269,13 @@ class CumplimientoMixin:
                 agregar(r, sujeto, ini)
         return filas
 
-    def _cum_filas_relacion(self, rel, cache):
-        """Filas de los requerimientos asignados a la relación (contrato vacío)."""
+    def _cum_filas_relacion(self, rel, cache, anio=None):
+        """Filas de los requerimientos asignados a la relación (contrato vacío), hoy o de `anio`."""
         fr = self.ctr_f["relaciones_entre_empresas"]
         a = rel.get("answers") or {}
         if a.get(fr["estatus"]) == opt("Inactivo"):
             return []
-        anio = self._ctr_hoy().year
+        anio = anio or self._ctr_hoy().year
         desde = max(_fecha(a.get(fr["fecha_alta"])) or date(anio, 1, 1), date(anio, 1, 1))
         hasta = date(anio, 12, 31)
         empresa = {"id": str(a.get(fr["contratista_id"]) or ""), "nombre": a.get(fr["contratista"]) or ""}
@@ -283,6 +290,79 @@ class CumplimientoMixin:
                               "limitante": r["limitante"], "sujeto": {"tipo": "Empresa", "empresa": empresa},
                               "periodo": p})
         return filas
+
+    def _cum_con_anteriores(self, generar, existentes):
+        """Filas de hoy más las de años anteriores que se conservan.
+
+        `generar(anio)` da las filas de ese año (None = hoy). De un año anterior
+        entran las que ya están guardadas y siguen aplicando, y las que faltan
+        pero aún no vencen (diciembre vence en enero). No se crean adeudos ya
+        vencidos que nunca se pidieron."""
+        f = self.ctr_f["cumplimiento_de_requerimientos"]
+        hoy = self._ctr_hoy()
+        filas = generar(None)
+        guardadas = {self._cum_llave_rec(r) for r in existentes}
+        fines = [_fecha((r.get("answers") or {}).get(f["periodo_fin"])) for r in existentes]
+        anios = {d.year for d in fines if d and d.year < hoy.year} | {hoy.year - 1}
+        for anio in sorted(anios, reverse=True):
+            for fila in generar(anio):
+                p = fila["periodo"]
+                if self._cum_llave(fila) in guardadas or (p["clave"] != "unico" and p["vence"] >= hoy.isoformat()):
+                    filas.append(fila)
+        return filas
+
+    def _cum_contratos_terminados(self, ids):
+        """De esos contratos, los que terminaron en un año anterior."""
+        fc = self.ctr_f["contratos_de_servicio"]
+        ids = [ObjectId(i) for i in ids if ObjectId.is_valid(i)]
+        if not ids:
+            return set()
+        fines = {str(c["_id"]): _fecha((c.get("answers") or {}).get(fc["fin"]))
+                 for c in self._ctr_find(self.CONTRATOS_FORM, {"_id": {"$in": ids}})}
+        return {i for i, fin in fines.items() if fin and fin.year < self._ctr_hoy().year}
+
+    def cum_filas_vigentes(self, rows, anio=None):
+        """Las filas que se piden en el año en curso (o en `anio`, si es anterior).
+
+        Un contrato o relación que aún no se recalcula este año sigue con sus
+        filas del último: no tenerlas nuevas no es haber terminado."""
+        f = self.ctr_f["cumplimiento_de_requerimientos"]
+        hoy = self._ctr_hoy().year
+
+        def datos(r):
+            a = r.get("answers") or {}
+            fin = _fecha(a.get(f["periodo_fin"]))
+            contrato = str(a.get(f["contrato_id"]) or "")
+            return contrato, contrato or f"rel:{a.get(f['relacion_id'])}", a.get(f["periodo_clave"]) == "unico", \
+                fin.year if fin else hoy
+
+        ultimo = {}  # último año calculado, según sus periodos
+        for r in rows:
+            contrato, grupo, unico, fin = datos(r)
+            if not unico:
+                ultimo[grupo] = max(ultimo.get(grupo, 0), fin)
+        atrasados = {g for g, y in ultimo.items() if y < hoy}
+        atrasados -= self._cum_contratos_terminados([g for g in atrasados if not g.startswith("rel:")])
+
+        def vigente(r):
+            contrato, grupo, unico, fin = datos(r)
+            if unico and not contrato:
+                return True  # el de la relación se renueva cada año
+            desde = ultimo[grupo] if grupo in atrasados and not unico else hoy
+            return fin >= min(anio or hoy, desde)
+        return [r for r in rows if vigente(r)]
+
+    def cum_filas_que_cuentan(self, rows):
+        """Las que entran en los % y los avisos: las vigentes y los periodos de
+        años anteriores sin resolver."""
+        f = self.ctr_f["cumplimiento_de_requerimientos"]
+        vigentes = {id(r) for r in self.cum_filas_vigentes(rows)}
+
+        def cuenta(r):
+            a = r.get("answers") or {}
+            estado = label(ESTADOS_MANUALES, a.get(f["estado_manual"])) or label(ESTADOS, a.get(f["estado"]))
+            return id(r) in vigentes or (a.get(f["periodo_clave"]) != "unico" and estado not in NO_PENDIENTE)
+        return [r for r in rows if cuenta(r)]
 
     # --------------------------------------------------------- escritura
 
@@ -392,12 +472,16 @@ class CumplimientoMixin:
         # los requerimientos no existen en esta cuenta y se borrarían las filas.
         if self.sync_es_espejo(a):
             return {"contrato": str(contrato_id), "espejo": True}
-        filas = self._cum_filas_contrato(rec, cache)
         existentes = self._ctr_find(self.CUMPLIMIENTO_FORM, {f"answers.{fcu['contrato_id']}": str(contrato_id)})
+        filas = self._cum_con_anteriores(lambda anio: self._cum_filas_contrato(rec, cache, anio), existentes)
         res = self._cum_sincronizar(filas, existentes, str(a.get(fc["cliente_id"]) or ""), cache)
 
         # % del contrato (los tres anillos) y estatus.
         rows = self._ctr_find(self.CUMPLIMIENTO_FORM, {f"answers.{fcu['contrato_id']}": str(contrato_id)})
+        fin = _fecha(a.get(fc["fin"]))
+        # Un contrato que terminó en un año anterior conserva su % con todas sus filas.
+        if not fin or fin.year >= self._ctr_hoy().year:
+            rows = self.cum_filas_que_cuentan(rows)
         def est(r):
             x = r.get("answers") or {}
             return label(ESTADOS_MANUALES, x.get(fcu["estado_manual"])) or label(ESTADOS, x.get(fcu["estado"])) or "En plazo"
@@ -440,11 +524,12 @@ class CumplimientoMixin:
         existentes = self._ctr_find(self.CUMPLIMIENTO_FORM, {
             f"answers.{fcu['relacion_id']}": str(relacion_id),
             f"answers.{fcu['contrato_id']}": {"$in": [None, ""]}})
-        res = self._cum_sincronizar(self._cum_filas_relacion(rel, cache), existentes,
-                                    str(a.get(fr["cliente_id"]) or ""), cache)
+        filas = self._cum_con_anteriores(lambda anio: self._cum_filas_relacion(rel, cache, anio), existentes)
+        res = self._cum_sincronizar(filas, existentes, str(a.get(fr["cliente_id"]) or ""), cache)
         rows = self._ctr_find(self.CUMPLIMIENTO_FORM, {f"answers.{fcu['relacion_id']}": str(relacion_id)})
         pct = porcentaje([label(ESTADOS_MANUALES, (r.get("answers") or {}).get(fcu["estado_manual"]))
-                          or label(ESTADOS, (r.get("answers") or {}).get(fcu["estado"])) or "En plazo" for r in rows])
+                          or label(ESTADOS, (r.get("answers") or {}).get(fcu["estado"])) or "En plazo"
+                          for r in self.cum_filas_que_cuentan(rows)])
         if a.get(fr["cumplimiento_pct"]) != pct:
             self._ctr_patch(self.RELACIONES_FORM, str(relacion_id), con_pct(a, {fr["cumplimiento_pct"]: pct}),
                             "motor_cumplimiento")
@@ -502,8 +587,14 @@ class CumplimientoMixin:
             return []
         mi_empresa = self.ctr_empresa_activa_id()
         f = self.ctr_f["cumplimiento_de_requerimientos"]
+        # Sin `anio`: lo vigente y lo pendiente de años anteriores, no el historial.
+        # Un contrato que ya terminó sí muestra todo lo suyo.
+        solo_cuentan = not anio
         if contrato_id:
-            self._ctr_contrato_visible(contrato_id)
+            a = (self._ctr_contrato_visible(contrato_id) or {}).get("answers") or {}
+            fin = _fecha(a.get(self.ctr_f["contratos_de_servicio"]["fin"]))
+            if fin and fin.year < self._ctr_hoy().year:
+                solo_cuentan = False
             match = {f"answers.{f['contrato_id']}": str(contrato_id)}
         elif relacion_id:
             self._rel_visible(relacion_id, mi_empresa)
@@ -517,11 +608,14 @@ class CumplimientoMixin:
         if empleado_id:
             match[f"answers.{f['sujeto_empleado_id']}"] = str(empleado_id)
         if anio:
-            match["$or"] = [{f"answers.{f['periodo_clave']}": "unico"},
+            # Los "unico" de un contrato que terminó antes de ese año ya no se piden.
+            match["$or"] = [{f"answers.{f['periodo_clave']}": "unico",
+                             "$or": [{f"answers.{f['contrato_id']}": {"$in": [None, ""]}},
+                                     {f"answers.{f['periodo_fin']}": {"$gte": f"{_int(anio)}-"}}]},
                             {f"answers.{f['periodo_inicio']}": {"$regex": f"^{_int(anio)}-"}}]
         rows = self._ctr_find(self.CUMPLIMIENTO_FORM, match,
                               sort=[(f"answers.{f['requerimiento']}", 1), (f"answers.{f['periodo_inicio']}", 1)])
-        return [self.cum_fila_out(r) for r in rows]
+        return [self.cum_fila_out(r) for r in (self.cum_filas_que_cuentan(rows) if solo_cuentan else rows)]
 
     def set_estado_cumplimiento(self, cumplimiento_id, estado=None, motivo=""):
         """Fija o quita el estado manual (ccOv). Solo el cliente de la relación."""

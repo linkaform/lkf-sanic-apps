@@ -10,6 +10,8 @@ Decisiones de Paco (2026-12-14, demo United Brands):
   estado manual que fijó el cliente en la fila guardada gana sobre el calculado.
 - Cuentan los contratos donde esta cuenta es el cliente, vigentes por fechas y
   no Cancelados, Pausados ni Pendientes (sin aceptar por el contratista).
+- También detiene lo que quedó pendiente de años anteriores (2026-12-22), con
+  las mismas filas que conserva el motor (`_cum_con_anteriores`).
 - Usuario, licencias y rostro quedan fuera.
 - 2612-1864 (Pato, 2026-12-16): si solo faltan documentos, el guardia puede
   autorizar la entrada con un motivo, bajo su responsabilidad. Veto,
@@ -82,14 +84,19 @@ class AccesoContratistasMixin:
             (pausados if manual == opt("Pausado") else vigentes).append(c)
         return vigentes, pausados
 
-    def _acc_estados_guardados(self, contrato_id, empleado_id):
-        """Estado manual de las filas guardadas, por (requerimiento, periodo)."""
+    def _acc_filas_guardadas(self, contrato_id, empleado_id):
+        """Filas de cumplimiento guardadas del empleado en el contrato, de cualquier año."""
         if not self.CUMPLIMIENTO_FORM:
-            return {}
+            return []
+        f = self.ctr_f["cumplimiento_de_requerimientos"]
+        return self._ctr_find(self.CUMPLIMIENTO_FORM, {f"answers.{f['contrato_id']}": str(contrato_id),
+                                                       f"answers.{f['sujeto_empleado_id']}": str(empleado_id)})
+
+    def _acc_estados_manuales(self, guardadas):
+        """Estado manual de las filas guardadas, por (requerimiento, periodo)."""
         f = self.ctr_f["cumplimiento_de_requerimientos"]
         out = {}
-        for r in self._ctr_find(self.CUMPLIMIENTO_FORM, {f"answers.{f['contrato_id']}": str(contrato_id),
-                                                         f"answers.{f['sujeto_empleado_id']}": str(empleado_id)}):
+        for r in guardadas:
             a = r.get("answers") or {}
             manual = label(ESTADOS_MANUALES, a.get(f["estado_manual"]))
             if manual:
@@ -100,13 +107,18 @@ class AccesoContratistasMixin:
         """Requerimientos limitantes del empleado en el contrato que no cumple hoy."""
         fc = self.ctr_f["contratos_de_servicio"]
         cliente_id = str((contrato.get("answers") or {}).get(fc["cliente_id"]) or "")
-        manuales = self._acc_estados_guardados(str(contrato["_id"]), empleado_id)
-        pendientes = []
-        for fila in self._cum_filas_contrato(contrato, cache):
+        guardadas = self._acc_filas_guardadas(str(contrato["_id"]), empleado_id)
+        manuales = self._acc_estados_manuales(guardadas)
+        pendientes, vistos = [], set()
+        for fila in self._cum_con_anteriores(lambda anio: self._cum_filas_contrato(contrato, cache, anio), guardadas):
             suj = fila["sujeto"]
             if not fila["limitante"] or suj["tipo"] != "Persona" or suj["empleado"]["id"] != str(empleado_id):
                 continue
             req, periodo = fila["requerimiento"], fila["periodo"]
+            # Un "unico" sale en cada año que se genera: cuenta una vez.
+            if (req["id"], periodo["clave"]) in vistos:
+                continue
+            vistos.add((req["id"], periodo["clave"]))
             estado = manuales.get((req["id"], periodo["clave"]))
             doc = None
             if not estado:
@@ -165,8 +177,8 @@ class AccesoContratistasMixin:
             contratos.append({"id": str(c["_id"]), "folio": folio, "pendientes": pendientes,
                               "fin": ca.get(fc["fin"]) or None, "equipos": equipos})
             for p in pendientes:
-                extra = f" (vigencia {p['vigencia_fin']})" if p.get("vigencia_fin") else \
-                    (f" ({p['periodo']})" if p.get("periodo") else "")
+                extra = ", ".join(x for x in (p.get("periodo"), p.get("vigencia_fin") and f"vigencia {p['vigencia_fin']}") if x)
+                extra = f" ({extra})" if extra else ""
                 documentos.append(f"{p['requerimiento']}: {p['estado']}{extra}" + (f" · {folio}" if len(vigentes) > 1 else ""))
         motivos = bloqueantes + documentos
         return {"es_contratista": True, "permitido": not motivos, "autorizable": bool(documentos) and not bloqueantes,
