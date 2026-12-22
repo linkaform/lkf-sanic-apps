@@ -1122,6 +1122,8 @@ class AccesosModel(Base):
             'envio_por':"6810180169eeaca9517baa5b",
             'grupo_requisitos':"676975321df93a68a609f9ce",
             'grupo_tipo_de_pase': '694055a57d064b380f010d7f',
+            'grupo_tags_incidencias': '6ae9a1c04f7d2b85e36c1908',
+            'tag_incidencia': '6ae9a1c04f7d2b85e36c1909',
             'ubicacion':"663e5c57f5b8a7ce8211ed0b",
             'ubicacion_cat':  f"{self.Location.UBICACIONES_CAT_OBJ_ID}",
             'prefijo_telefonico':'6a221532db633d0cf4faf12f',

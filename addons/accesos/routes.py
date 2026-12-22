@@ -1157,6 +1157,10 @@ async def get_catalogo_area_empleado_incidencias(request: Request):
 async def get_catalogo_usuarios_incidencias(request: Request):
     return json({"data": service.catalogo_usuarios_incidencias()}, status=200)
 
+@accesos_bp.get("/get_tags_incidencias")
+async def get_get_tags_incidencias(request: Request):
+    return json({"data": service.get_tags_incidencias()}, status=200)
+
 @accesos_bp.get("/catalogo_incidencias_plano")
 async def get_catalogo_incidencias_plano(request: Request):
     return json({"data": service.catalogo_incidencias_plano()}, status=200)
