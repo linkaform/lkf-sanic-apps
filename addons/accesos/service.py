@@ -1672,10 +1672,11 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
                     self.f['incidente_area']: self.unlist(answers.get(self.Location.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID, {}).get(self.f['incidente_area'], []))
                 },
                 self.incidence_fields['tipo_incidencia']: incidente,
-                self.incidence_fields['comentario_incidente_bitacora']: incidencia.get(self.f['comentario_incidente_bitacora'], ''),
+                self.incidence_fields['estatus']: 'abierto',
+                self.incidence_fields['comentario_incidencia']: incidencia.get(self.f['comentario_incidente_bitacora'], ''),
                 self.incidence_fields['evidencia_incidencia']: incidencia.get(self.f['incidente_evidencia'], []),
                 self.incidence_fields['documento_incidencia']: incidencia.get(self.f['incidente_documento'], []),
-                self.incidence_fields['prioridad_incidencia']: incidencia.get(self.incidence_fields['prioridad_incidencia'], 'baja'),
+                self.incidence_fields['prioridad_incidencia']: incidencia.get(self.incidence_fields['prioridad_incidencia'], 'leve'),
                 self.incidence_fields['notificacion_incidencia']: incidencia.get(self.incidence_fields['notificacion_incidencia'], 'no'),
             })
         return format_grupo_incidencias
@@ -10816,6 +10817,24 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
     INCIDENCIA_CAMPOS_LIBRES = ('estatus', 'seguimientos_incidencia',
                                 'afectacion_patrimonial_incidencia', 'acciones_correctivas_incidencia')
 
+    # Datos que se conservan si quien guarda no los manda: el patch reemplaza el
+    # registro completo y el front no los tiene todos en el formulario.
+    INCIDENCIA_CAMPOS_CONSERVAR = (
+        'falla_generada_url', 'origen_incidencia', 'url_registro_padre',
+        'tipo_incidencia', 'tipo_dano_incidencia',
+        # Persona extraviada
+        'nombre_completo_persona_extraviada', 'edad', 'color_piel', 'color_cabello',
+        'estatura_aproximada', 'descripcion_fisica_vestimenta', 'nombre_completo_responsable',
+        'parentesco', 'num_doc_identidad', 'telefono', 'info_coincide_con_videos',
+        'responsable_que_entrega',
+        # Robo de cableado y de vehículo
+        'valor_estimado', 'pertenencias_sustraidas', 'placas', 'tipo', 'marca', 'modelo', 'color',
+    )
+
+    def _incidencia_datos_conservados(self, antes, nuevos):
+        """ Los INCIDENCIA_CAMPOS_CONSERVAR que la incidencia ya tenía y no vienen en nuevos. """
+        return {k: antes[k] for k in self.INCIDENCIA_CAMPOS_CONSERVAR if k not in nuevos and antes.get(k)}
+
     def _puede_editar_incidencia_match(self):
         """ Expresión de $project: True si el usuario es admin o creó la incidencia. """
         if self.get_visible_user_ids(admin_ve_todo=True) is None:
@@ -13934,7 +13953,7 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
             r['datos_deposito_incidencia'] = self.format_datos_deposito(r.get('datos_deposito_incidencia',[]))
             r['seguimientos_incidencia'] = self.format_seguimiento_incidencias(r.get('seguimientos_incidencia',[]))
             r['tags'] = self.format_tags_incidencias(r.get('tags',[]))
-            r['prioridad_incidencia'] = r.get('prioridad_incidencia',[]).title()
+            r['prioridad_incidencia'] = (r.get('prioridad_incidencia') or '').title()
             r['color_piel'] = r.get('color_piel',"").capitalize().replace("_", " ")
             r['estatus'] = r.get('estatus',"").capitalize()
             return r
@@ -15535,6 +15554,8 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
         folio: Folio de la incidencia a actualizar.
         incidencia_grupo_seguimiento: Lista de diccionarios con los datos del seguimiento.
         """
+        if not incidencia_grupo_seguimiento:
+            return {'status_code': 400, 'type': 'error', 'msg': 'Falta el seguimiento.', 'data': {}}
         incidence_selected = self.get_list_incidences([location] if location else [], area, folio=folio)
         if incidence_selected:
             incidence_selected = incidence_selected[0]
@@ -15587,6 +15608,7 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
             "incidencia": incidence_selected.get("incidencia") or incidence_selected.get("incidente") or '',
             "estatus": estatus or incidence_selected.get("estatus", '')
         }
+        incidencia_seg.update(self._incidencia_datos_conservados(incidence_selected, incidencia_seg))
         answers = {}
         for key, value in incidencia_seg.items():
             if key == 'categoria':
@@ -15889,6 +15911,7 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
         # Igual con los tags; para quitarlos todos se manda la lista vacía.
         if 'tags' not in data_incidences and antes.get('tags'):
             data_incidences = {**data_incidences, 'tags': antes['tags']}
+        data_incidences = {**data_incidences, **self._incidencia_datos_conservados(antes, data_incidences)}
         answers = {}
         # answers[self.incidence_fields['estatus']]="abierto"
         for key, value in data_incidences.items():
@@ -16027,7 +16050,9 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
                 answers[self.incidence_fields['color_piel']] = f"{value}".lower().replace(" ", "_")
             elif key == 'estatus':
                 answers[self.incidence_fields['estatus']] = f"{value}".lower().replace(" ", "_")
-
+            elif key in ('categoria', 'sub_categoria', 'incidencia', 'incidente'):
+                # Ya se agregaron dentro del catálogo de incidencia arriba.
+                pass
             elif key in self.incidence_fields:
                 answers.update({f"{self.incidence_fields[key]}":value})
             # Llaves que el form no conoce se ignoran: antes tronaban con KeyError
