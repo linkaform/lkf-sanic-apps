@@ -19635,6 +19635,8 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
                     f['cantidad_faltante_material']: m.get('cantidad_faltante', ''),
                     f['peso_material']:            m.get('peso', ''),
                     f['volumen_material']:         m.get('volumen', ''),
+                    f['evidencia_material']:       m.get('evidencia', []),
+                    f['comentario_material']:      m.get('comentario', ''),
                 }
                 for i, m in enumerate(current.get('materiales', []))
                 if i not in indexes_borrar
