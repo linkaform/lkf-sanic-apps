@@ -67,18 +67,23 @@ class CumplimientoDocumentalMixin:
 
     # ----------------------------------------------------------- datos
 
-    def _cd_contexto(self, mi_empresa):
-        """Requerimientos que aplican, documentos de la empresa y No aplica del motor."""
+    def _cd_contexto(self, mi_empresa, anio=None):
+        """Requerimientos que aplican (en `anio`), documentos de la empresa y No aplica del motor."""
         fq = self.ctr_f["requerimientos_de_cumplimiento"]
         fd = self.ctr_f["documentos_de_cumplimiento"]
         fcu = self.ctr_f["cumplimiento_de_requerimientos"]
         motor = self._ctr_find(self.CUMPLIMIENTO_FORM, {
             f"answers.{fcu['sujeto_empresa_id']}": mi_empresa,
             f"answers.{fcu['sujeto_tipo']}": opt("Empresa")}) if self.CUMPLIMIENTO_FORM else []
-        exigidos = {str((m.get("answers") or {}).get(fcu["requerimiento_id"]) or "") for m in motor}
+        # Lo de un contrato que terminó antes de `anio` ya no se exige.
+        vigentes = self.cum_filas_vigentes(motor, anio)
+        exigidos = {str((m.get("answers") or {}).get(fcu["requerimiento_id"]) or "") for m in vigentes}
+        vigentes = {id(m) for m in vigentes}
         manual = {}
         for m in motor:
             a = m.get("answers") or {}
+            if a.get(fcu["periodo_clave"]) == "unico" and id(m) not in vigentes:
+                continue
             k = (str(a.get(fcu["requerimiento_id"]) or ""), a.get(fcu["periodo_clave"]) or "unico")
             manual.setdefault(k, []).append(label(ESTADOS_MANUALES, a.get(fcu["estado_manual"])))
         no_aplica = {k for k, v in manual.items() if v and all(x == "No aplica" for x in v)}
@@ -138,7 +143,7 @@ class CumplimientoDocumentalMixin:
         return {"clave": p["clave"], "estado": estado, "documento": ref}
 
     def _cd_matriz(self, mi_empresa, anio):
-        reqs, docs, no_aplica = self._cd_contexto(mi_empresa)
+        reqs, docs, no_aplica = self._cd_contexto(mi_empresa, anio)
         hoy = self._ctr_hoy().isoformat()
         ini, fin = date(anio, 1, 1), date(anio, 12, 31)
         pestanas = {}
@@ -429,8 +434,9 @@ class CumplimientoDocumentalMixin:
         fcu = self.ctr_f["cumplimiento_de_requerimientos"]
         emp_estados = []
         if self.CUMPLIMIENTO_FORM:
-            for m in self._ctr_find(self.CUMPLIMIENTO_FORM, {f"answers.{fcu['sujeto_empresa_id']}": mi_empresa,
-                                                             f"answers.{fcu['sujeto_tipo']}": opt("Persona")}):
+            for m in self.cum_filas_que_cuentan(self._ctr_find(
+                    self.CUMPLIMIENTO_FORM, {f"answers.{fcu['sujeto_empresa_id']}": mi_empresa,
+                                             f"answers.{fcu['sujeto_tipo']}": opt("Persona")})):
                 a = m.get("answers") or {}
                 emp_estados.append(label(ESTADOS_MANUALES, a.get(fcu["estado_manual"]))
                                    or label(ESTADOS, a.get(fcu["estado"])) or "En plazo")

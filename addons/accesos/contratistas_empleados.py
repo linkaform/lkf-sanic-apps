@@ -279,7 +279,8 @@ class EmpleadosMixin:
                         contratos[i].append(ref)
         if ids and self.CUMPLIMIENTO_FORM:
             f = self.ctr_f["cumplimiento_de_requerimientos"]
-            for r in self._ctr_find(self.CUMPLIMIENTO_FORM, {f"answers.{f['sujeto_empleado_id']}": {"$in": ids}}):
+            for r in self.cum_filas_que_cuentan(self._ctr_find(
+                    self.CUMPLIMIENTO_FORM, {f"answers.{f['sujeto_empleado_id']}": {"$in": ids}})):
                 a = r.get("answers") or {}
                 estado = label(ESTADOS_MANUALES, a.get(f["estado_manual"])) or label(ESTADOS, a.get(f["estado"])) \
                     or "En plazo"
@@ -869,8 +870,9 @@ class EmpleadosMixin:
         if self.CUMPLIMIENTO_FORM:
             fc = self.ctr_f["cumplimiento_de_requerimientos"]
             folios = {}
-            for row in self._ctr_find(self.CUMPLIMIENTO_FORM, {f"answers.{fc['sujeto_empleado_id']}": empleado_id},
-                                      sort=[(f"answers.{fc['periodo_inicio']}", -1)]):
+            for row in self.cum_filas_que_cuentan(self._ctr_find(
+                    self.CUMPLIMIENTO_FORM, {f"answers.{fc['sujeto_empleado_id']}": empleado_id},
+                    sort=[(f"answers.{fc['periodo_inicio']}", -1)])):
                 f = self.cum_fila_out(row)
                 r = renglon(f["requerimiento"]["id"])
                 if not r:
@@ -1225,8 +1227,12 @@ class EmpleadosMixin:
             return {"pendientes": 0, "total": 0}
         f = self.ctr_f["cumplimiento_de_requerimientos"]
         estados = []
-        for r in self._ctr_find(self.CUMPLIMIENTO_FORM, {f"answers.{f['contrato_id']}": str(contrato_id),
-                                                         f"answers.{f['sujeto_empleado_id']}": str(empleado_id)}):
+        rows = self._ctr_find(self.CUMPLIMIENTO_FORM, {f"answers.{f['contrato_id']}": str(contrato_id),
+                                                       f"answers.{f['sujeto_empleado_id']}": str(empleado_id)})
+        # Un contrato terminado conserva su cuenta completa, como su %.
+        if not self._cum_contratos_terminados([str(contrato_id)]):
+            rows = self.cum_filas_que_cuentan(rows)
+        for r in rows:
             a = r.get("answers") or {}
             estados.append(label(ESTADOS_MANUALES, a.get(f["estado_manual"])) or label(ESTADOS, a.get(f["estado"]))
                            or "En plazo")

@@ -51,7 +51,7 @@ class NotificacionesMixin:
         if requerimiento_id:
             match[f"answers.{fcu['requerimiento_id']}"] = str(requerimiento_id)
         por_req = {}
-        for r in self._ctr_find(self.CUMPLIMIENTO_FORM, match):
+        for r in self.cum_filas_que_cuentan(self._ctr_find(self.CUMPLIMIENTO_FORM, match)):
             a = r.get("answers") or {}
             estado = label(ESTADOS_MANUALES, a.get(fcu["estado_manual"])) or label(ESTADOS, a.get(fcu["estado"]))
             if estado not in INCUMPLE:
@@ -96,7 +96,10 @@ class NotificacionesMixin:
     @staticmethod
     def _ntf_mensaje(destinatario, cliente, incumplimientos, anio):
         saludo = f"Hola {destinatario['nombre']}," if destinatario and destinatario.get("nombre") else "Hola,"
-        lineas = [saludo, "", f"{cliente} te avisa que estas obligaciones no se cumplieron en {anio}:", ""]
+        # Lo pendiente de un año anterior se sigue avisando con su año.
+        anios = sorted({p["clave"][:4] if p["clave"] != "unico" else str(anio)
+                        for g in incumplimientos for p in g["periodos"]}) or [str(anio)]
+        lineas = [saludo, "", f"{cliente} te avisa que estas obligaciones no se cumplieron en {' y '.join(anios)}:", ""]
         for g in incumplimientos:
             periodos = ", ".join(f"{p['clave'] if p['clave'] != 'unico' else 'vigente'}"
                                  f"{' (' + p['sujeto'] + ')' if p.get('sujeto') else ''}: {p['estado']}"
