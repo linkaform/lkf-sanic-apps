@@ -2420,7 +2420,10 @@ async def get_get_andenes(request: Request):
 
 @accesos_bp.get("/get_bitac_transportista_record")
 async def get_get_bitac_transportista_record(request: Request):
-    response = service.get_bitac_transportista_record(request.args.get("record_id"))
+    record_id = request.args.get("record_id")
+    response = service.get_bitac_transportista_record(record_id)
+    if response:
+        response["etapas"] = service.get_etapas_transportista(record_id)
     return json({"data": response}, status=200)
 
 @accesos_bp.get("/get_bitac_transportista_records")

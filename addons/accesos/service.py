@@ -6659,12 +6659,17 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Sync
             },
         ]
 
-    @_get_mongo_distinct_list
-    def get_transportistas_estatus(self):
-        return {
-            "form_id": self.BITACORA_TRANSPORTISTAS,
-            "field": f"answers.{self.bitacora_transportista_fields['estatus']}"
-        }
+    # Estatus de la bitácora en el orden del flujo. Los filtros ofrecen todos, aunque la
+    # cuenta todavía no tenga registros en alguno.
+    ESTATUS_TRANSPORTISTAS = {
+        'programado': 'Programado',
+        'arribo': 'Arribo',
+        'inspeccion_entrada': 'Inspección de entrada',
+        'carga_/_descarga': 'Carga / Descarga',
+        'inspeccion_salida': 'Inspección de salida',
+        'terminado': 'Terminado',
+        'descartado': 'Descartado',
+    }
 
     @_get_mongo_distinct_list
     def get_transportistas_tipo_vehiculo(self):
@@ -6687,8 +6692,15 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Sync
             "field": f"answers.{self.bitacora_transportista_fields['anden_asignado']}"
         }
 
+    @_get_mongo_distinct_list
+    def get_transportistas_operacion(self):
+        return {
+            "form_id": self.BITACORA_TRANSPORTISTAS,
+            "field": f"answers.{self.bitacora_transportista_fields['tipo_de_operacion']}"
+        }
+
     def get_filters_transportistas(self):
-        estatus = self.get_transportistas_estatus()
+        operacion = self.get_transportistas_operacion()
         tipo_vehiculo = self.get_transportistas_tipo_vehiculo()
         empresa = self.get_transportistas_empresa()
         anden = self.get_transportistas_anden()
@@ -6698,7 +6710,14 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Sync
                 "key": "estatus",
                 "label": "Estatus",
                 "type": "multiple",
-                "options": [{"label": i.capitalize().replace('_', ' '), "value": i} for i in estatus]
+                "options": [{"label": label, "value": value} for value, label in self.ESTATUS_TRANSPORTISTAS.items()]
+            },
+            {
+                "defaultDisplayOpen": True,
+                "key": "tipo_de_operacion",
+                "label": "Operación",
+                "type": "multiple",
+                "options": [{"label": i.capitalize(), "value": i} for i in operacion if i]
             },
             {
                 "defaultDisplayOpen": False,
@@ -13002,14 +13021,15 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Sync
         salida, cuando la visita queda terminada. Las programadas aún no entran."""
         f, mf = self.bitacora_transportista_fields, self.mf
         match = self.transportistas_base_match(date_from, date_to, locations)
-        rows = self.cr.aggregate([
+        rows = list(self.cr.aggregate([
             {'$match': match},
-            {'$project': {'folio': 1, 'updated_at': 1, **{f'answers.{campo}': 1 for campo in [
+            {'$project': {'folio': 1, 'updated_at': 1, 'other_versions': 1, **{f'answers.{campo}': 1 for campo in [
                 f['estatus'], f['fecha_hora_ingreso'], f['fecha_hora_terminado'], f['num_de_pase'], f['conductor'],
                 f['empresa_transportista'], f['tipo_de_operacion'], f['tipo_de_vehiculo'], f['placas_de_vehiculo'],
                 f['color_vehiculo'], f['grupo_remolques'], f['anden_asignado'], self.AREAS_DE_LAS_UBICACIONES_CAT_OBJ_ID,
             ]}}},
-        ])
+        ]))
+        etapas = self._etapas_transportistas(rows)
         filas = []
         for rec in rows:
             a = rec.get('answers') or {}
@@ -13051,6 +13071,7 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Sync
                 'programada': None,
                 'operacion': ('R' if es_recoleccion else 'E') if operacion else None,
                 'remolque': self._rc_uno(remolque.get(f['tipo_remolque'])) or '',
+                'etapas': etapas.get(str(rec.get('_id')), []),
             })
         return filas
 
@@ -18787,6 +18808,56 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Sync
         ]
         return self.format_cr(self.cr.aggregate(query), get_one=True)
 
+    def _etapas_transportistas(self, registros):
+        """{id: [{etapa, inicio, fin, minutos}]} con el tiempo de cada unidad en cada etapa.
+        Sale de las versiones que LinkaForm guarda en cada cambio del registro (answer_version),
+        así que también cubre los registros anteriores a este reporte. La etapa en curso va sin
+        `fin` y con los minutos que lleva. `registros`: crudos, con other_versions, updated_at
+        y el estatus en answers."""
+        f_estatus = self.bitacora_transportista_fields['estatus']
+        cambios = {
+            str(r['_id']): [(r['updated_at'], (r.get('answers') or {}).get(f_estatus))]
+            for r in registros if r.get('updated_at')
+        }
+        ids = [ObjectId(v['uri'].strip('/').split('/')[-1]) for r in registros for v in r.get('other_versions') or []]
+        if ids:
+            versiones = self.net.get_collections(collection='answer_version').find(
+                {'_id': {'$in': ids}},
+                {'connection_record_id': 1, 'updated_at': 1, f'answers.{f_estatus}': 1},
+            )
+            for v in versiones:
+                record_id = str(v.get('connection_record_id'))
+                if record_id in cambios and v.get('updated_at'):
+                    cambios[record_id].append((v['updated_at'], (v.get('answers') or {}).get(f_estatus)))
+
+        sin_tiempo = (None, '', 'programado', 'terminado', 'descartado')
+        etapas = {}
+        for record_id, historial in cambios.items():
+            # Al minuto, como se muestran: así la suma de las etapas cuadra con el total.
+            historial = [(fecha.replace(second=0, microsecond=0), estatus) for fecha, estatus in sorted(historial, key=lambda c: c[0])]
+            # Solo los cambios de estatus: guardar otra cosa también crea versión.
+            tramos = [c for i, c in enumerate(historial) if i == 0 or c[1] != historial[i - 1][1]]
+            etapas[record_id] = []
+            for i, (inicio, etapa) in enumerate(tramos):
+                if etapa in sin_tiempo:
+                    continue
+                fin = tramos[i + 1][0] if i + 1 < len(tramos) else None
+                etapas[record_id].append({
+                    'etapa': etapa,
+                    'inicio': self._rf_local(inicio),
+                    'fin': self._rf_local(fin),
+                    'minutos': int(((fin or datetime.utcnow()) - inicio).total_seconds() // 60),
+                })
+        return etapas
+
+    def get_etapas_transportista(self, record_id):
+        """Historial de etapas de una visita, para el detalle."""
+        registro = self.cr.find_one(
+            {'_id': ObjectId(record_id), 'form_id': self.BITACORA_TRANSPORTISTAS, 'deleted_at': {'$exists': False}},
+            {'other_versions': 1, 'updated_at': 1, f'answers.{self.bitacora_transportista_fields["estatus"]}': 1},
+        )
+        return self._etapas_transportistas([registro])[record_id] if registro else []
+
     def transportistas_search_fields(self):
         f = self.bitacora_transportista_fields
         estatus = f'answers.{f["estatus"]}'
@@ -18799,7 +18870,7 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Sync
             'estatus': {
                 'label': 'Estatus',
                 'paths': [estatus],
-                'options': lambda: self.facet_distinct_options(self.BITACORA_TRANSPORTISTAS, estatus),
+                'options': [{'value': value, 'label': label} for value, label in self.ESTATUS_TRANSPORTISTAS.items()],
             },
             'tipo_de_operacion': {'label': 'Operación', 'paths': [f'answers.{f["tipo_de_operacion"]}']},
             'tipo_de_vehiculo': {'label': 'Tipo de vehículo', 'paths': [f'answers.{f["tipo_de_vehiculo"]}']},
@@ -18894,6 +18965,7 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Sync
                 'estatus':            f'$answers.{f["estatus"]}',
                 'num_de_pase':        f'$answers.{f["num_de_pase"]}',
                 'fecha_hora_ingreso': f'$answers.{f["fecha_hora_ingreso"]}',
+                'fecha_hora_terminado': f'$answers.{f["fecha_hora_terminado"]}',
                 'material': {
                     '$let': {
                         'vars': {'primer': {'$arrayElemAt': [f'$answers.{f["grupo_materiales"]}', 0]}},
@@ -20494,7 +20566,8 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Sync
                     else:
                         comentario = None
                     for img in imgs:
-                        foto = dict(img)
+                        # '1_foto_del_sello' / 'defensa_evidencia' → 'foto del sello' / 'defensa'
+                        foto = {**img, 'punto': re.sub(r'^\d+_|_evidencia$', '', key).replace('_', ' ')}
                         if comentario:
                             foto['comentario'] = comentario
                         fotos.append(foto)
@@ -20506,7 +20579,8 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Sync
                     for fila in grupo:
                         documento = (fila or {}).get('documento')
                         if documento:
-                            fotos.extend(documento)
+                            punto = str(self._rc_uno(fila.get('tipo_de_documento')) or '').replace('_', ' ')
+                            fotos.extend({**img, 'punto': punto} for img in documento)
                 fotos_por_record[str(reg_db['_id'])] = fotos
 
         return [
@@ -20549,8 +20623,9 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Sync
                 continue
             previo = campos[i - 1] if i > 0 else {}
             comentario = answers.get(previo.get('field_id')) if previo.get('field_type') == 'textarea' else None
+            radio = campos[i - 2] if i > 1 and campos[i - 2].get('field_type') == 'radio' else campo
             for img in imagenes(answers.get(campo.get('field_id'))):
-                foto = dict(img)
+                foto = {**img, 'punto': radio.get('label') or ''}
                 if isinstance(comentario, str) and comentario.strip():
                     foto['comentario'] = comentario.strip()
                 fotos.append(foto)
