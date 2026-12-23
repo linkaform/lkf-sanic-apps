@@ -10835,6 +10835,15 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
         """ Los INCIDENCIA_CAMPOS_CONSERVAR que la incidencia ya tenía y no vienen en nuevos. """
         return {k: antes[k] for k in self.INCIDENCIA_CAMPOS_CONSERVAR if k not in nuevos and antes.get(k)}
 
+    def _incidencia_answers_desconocidas(self, guardadas):
+        """
+        Las answers guardadas en campos que el back no maneja (se capturan en LinkaForm o los
+        agregó la cuenta a su forma): el patch reemplaza el registro completo y se perderían.
+        Solo campos sueltos: los grupos repetitivos se rearman con los subcampos conocidos.
+        """
+        conocidas = set(self.incidence_fields.values())
+        return {k: v for k, v in (guardadas or {}).items() if k not in conocidas}
+
     def _puede_editar_incidencia_match(self):
         """ Expresión de $project: True si el usuario es admin o creó la incidencia. """
         if self.get_visible_user_ids(admin_ve_todo=True) is None:
@@ -15761,7 +15770,8 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
         # print(err)
         if answers or folio:
             metadata = self.lkf_api.get_metadata(form_id=self.BITACORA_INCIDENCIAS)
-            metadata.update(self.get_record_by_folio(folio, self.BITACORA_INCIDENCIAS, select_columns={'_id':1}, limit=1))
+            metadata.update(self.get_record_by_folio(folio, self.BITACORA_INCIDENCIAS, select_columns={'_id':1, 'answers':1}, limit=1))
+            answers = {**self._incidencia_answers_desconocidas(metadata.get('answers')), **answers}
 
             metadata.update({
                     'properties': {
@@ -15776,7 +15786,6 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
                     'answers': answers,
                     '_id': qr_code
                 })
-            print(simplejson.dumps(metadata, indent=3))
             res= self.net.patch_forms_answers(metadata)
             if isinstance(res, dict) and res.get('status_code') in (200, 201, 202):
                 # incidence_selected es la versión de antes (ya formateada).
@@ -16062,7 +16071,8 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
         # print("incidencias answers", simplejson.dumps(answers, indent=4) )
         if answers or folio:
             metadata = self.lkf_api.get_metadata(form_id=self.BITACORA_INCIDENCIAS)
-            metadata.update(self.get_record_by_folio(folio, self.BITACORA_INCIDENCIAS, select_columns={'_id':1}, limit=1))
+            metadata.update(self.get_record_by_folio(folio, self.BITACORA_INCIDENCIAS, select_columns={'_id':1, 'answers':1}, limit=1))
+            answers = {**self._incidencia_answers_desconocidas(metadata.get('answers')), **answers}
             metadata.update({
                     'properties': {
                         "device_properties":{
