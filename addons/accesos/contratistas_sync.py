@@ -514,17 +514,33 @@ class SyncContratosMixin:
                 ea = e.get("answers") or {}
                 personas.append({"id": eid, "answers": {ef[k]: ea.get(ef[k]) for k in self._SYNC_CAMPOS_EMPLEADO
                                                         if ea.get(ef[k]) not in (None, "", [])}})
-        res = self.sync_llamar(con, "personal", {"contrato_id": str(contrato_id), "empleados": renglones,
-                                                 "personas": personas, "activos": a.get(fc["activos"]) or []})
-        # Los documentos que subió antes de ligarlos no pudieron llegar: se reenvían.
         fd = self.ctr_f["documentos_de_cumplimiento"]
         activos = [str(g.get(fc["activo_id"])) for g in a.get(fc["activos"]) or [] if g.get(fc["activo_id"])]
+        docs = {}
         if (personas or activos) and self.DOCUMENTOS_FORM:
-            for d in self._ctr_find(self.DOCUMENTOS_FORM, {"$or": [
-                    {f"answers.{fd['dueno_empleado_id']}": {"$in": [x["id"] for x in personas]}},
-                    {f"answers.{fd['dueno_equipo_id']}": {"$in": activos}}]}):
-                self._sync_seguro(self.sync_documento, str(d["_id"]))
+            docs = {str(d["_id"]): len((d.get("answers") or {}).get(fd["versiones"]) or [])
+                    for d in self._ctr_find(self.DOCUMENTOS_FORM, {
+                        f"answers.{fd['dueno_empresa_id']}": str(a.get(fc["contratista_id"]) or ""),
+                        f"answers.{fd['compartido_con']}.{fd['compartido_con_id']}": str(a.get(fc["cliente_id"]) or ""),
+                        "$or": [{f"answers.{fd['dueno_empleado_id']}": {"$in": [x["id"] for x in personas]}},
+                                {f"answers.{fd['dueno_equipo_id']}": {"$in": activos}}]})}
+        res = self.sync_llamar(con, "personal", {"contrato_id": str(contrato_id), "empleados": renglones,
+                                                 "personas": personas, "activos": a.get(fc["activos"]) or [],
+                                                 "documentos": list(docs)})
+        # Los documentos que subió antes de ligarlos no pudieron llegar: se manda lo
+        # que allá falta. Reenviar todos tenía la fila ocupada minutos en cada cambio.
+        alla = (res if isinstance(res, dict) else {}).get("documentos")
+        for documento_id, versiones in docs.items():
+            # Un cliente con una versión anterior no contesta qué tiene: van todos.
+            if not isinstance(alla, dict) or self._sync_le_falta(versiones, alla.get(documento_id)):
+                self._sync_seguro(self.sync_documento, documento_id, solo=con)
         return res
+
+    @staticmethod
+    def _sync_le_falta(versiones, suyas):
+        """¿Al cliente le falta mi documento? `suyas`: sus versiones, None si no lo
+        tiene, "borrado" si allá lo borraron (no se vuelve a mandar)."""
+        return suyas is None or (suyas != "borrado" and versiones > int(suyas))
 
     def ligar_contrato_empleado(self, empleado_id, contrato_id, perfiles):
         out = super().ligar_contrato_empleado(empleado_id, contrato_id, perfiles)
@@ -1031,8 +1047,26 @@ class SyncContratosMixin:
             cambios[fc["activos"]] = self._sync_activos_in(yo, a, p["activos"], hoy)
         if any((a.get(k) or []) != v for k, v in cambios.items()):
             yo._ctr_guardar_cambio(rec, cambios, "sync_personal")
-        return {"contrato": contrato_id, "empleados": len({r[fc["empleado_id"]] for r in renglones}),
-                "renglones": len(renglones)}
+        out = {"contrato": contrato_id, "empleados": len({r[fc["empleado_id"]] for r in renglones}),
+               "renglones": len(renglones)}
+        if isinstance(p.get("documentos"), list):
+            out["documentos"] = self._sync_documentos_que_tengo(yo, empresa_id, p["documentos"])
+        return out
+
+    def _sync_documentos_que_tengo(self, yo, dueno_id, ids):
+        """Cliente: {id: versiones, o "borrado"} de los documentos de ese contratista
+        por los que pregunta. El que no sale, no lo tengo."""
+        f = self.ctr_f["documentos_de_cumplimiento"]
+        out = {}
+        for rec in yo.cr.find({"_id": {"$in": [ObjectId(str(i)) for i in ids if ObjectId.is_valid(str(i))]},
+                               "form_id": yo.DOCUMENTOS_FORM},
+                              {"deleted_at": 1, f"answers.{f['dueno_empresa_id']}": 1, f"answers.{f['versiones']}": 1}):
+            a = rec.get("answers") or {}
+            if "deleted_at" in rec:
+                out[str(rec["_id"])] = "borrado"
+            elif str(a.get(f["dueno_empresa_id"]) or "") == dueno_id:
+                out[str(rec["_id"])] = len(a.get(f["versiones"]) or [])
+        return out
 
     _SYNC_CAMPOS_ACTIVO = ("activo", "activo_marca", "activo_modelo", "activo_serie", "activo_foto_url")
 
