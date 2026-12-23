@@ -4,6 +4,7 @@ import os
 import sys
 import asyncio
 import importlib.util
+import threading
 import pytz
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -2847,13 +2848,13 @@ async def post_set_estado_cumplimiento(request: Request):
     return json({"data": response}, status=200)
 
 
-_en_fondo = {"corriendo": False, "tarea": None}
+_DIARIAS = threading.Lock()  # una corrida de tareas diarias a la vez (por proceso)
+_en_fondo = set()
 
 
-def _lanzar_en_fondo(fn):
+def _lanzar_en_fondo(fn, candado):
     """Corre `fn` en un hilo sin esperar y responde 202: pasa del límite de 60 s de
-    Sanic. El recálculo general y las tareas diarias comparten el candado para no
-    recalcular lo mismo a la vez (por proceso)."""
+    Sanic. Si `candado` está tomado, ya hay una corrida y esta se omite."""
     async def correr():
         # to_thread copia el contexto de la tarea: el usuario y el JWT del request
         # siguen disponibles aunque el request ya haya respondido.
@@ -2863,15 +2864,16 @@ def _lanzar_en_fondo(fn):
             import traceback
             traceback.print_exc()
         finally:
-            _en_fondo["corriendo"] = False
+            candado.release()
 
-    ya_corria = _en_fondo["corriendo"]
+    ya_corria = not candado.acquire(blocking=False)
     if ya_corria:
         print(f"[en_fondo] {fn.__name__} omitida: ya había una corrida", flush=True)
     else:
-        _en_fondo["corriendo"] = True
         # Se guarda la referencia para que el recolector no se lleve la tarea a medias.
-        _en_fondo["tarea"] = asyncio.create_task(correr())
+        tarea = asyncio.create_task(correr())
+        _en_fondo.add(tarea)
+        tarea.add_done_callback(_en_fondo.discard)
     return json({"data": {"en_curso": True, "ya_corria": ya_corria}}, status=202)
 
 
@@ -2882,13 +2884,13 @@ async def post_recalcular_cumplimiento(request: Request):
         response = await asyncio.to_thread(
             service.recalcular_cumplimiento, p.get("contrato_id"), p.get("relacion_id"))
         return json({"data": response}, status=200)
-    return _lanzar_en_fondo(service.recalcular_cumplimiento)
+    return _lanzar_en_fondo(service.recalcular_cumplimiento, service.RECALCULO)
 
 
 # Proceso diario de la cuenta (2612-1865). Script puente: tareas_diarias_sdk.py
 @accesos_bp.post("/tareas_diarias")
 async def post_tareas_diarias(request: Request):
-    return _lanzar_en_fondo(service.correr_tareas_diarias)
+    return _lanzar_en_fondo(service.correr_tareas_diarias, _DIARIAS)
 
 
 # Cumplimiento documental de Mi Empresa (ME-07-B), mismo script puente.

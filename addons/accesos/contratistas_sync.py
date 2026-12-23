@@ -118,6 +118,14 @@ def _juntar_comentarios(f, mios, llegan):
     return out
 
 
+def _huellas_comentarios(f, comentarios):
+    """Huella corta de cada comentario, para comparar el hilo de las dos cuentas
+    sin mandar los textos. Recorta igual que _juntar_comentarios."""
+    topes = (("comentario_autor", 200), ("comentario_fecha", 40), ("comentario_texto", MAX_COMENTARIO))
+    return [hashlib.sha256("|".join(str(c.get(f[k]) or "")[:n].strip() for k, n in topes).encode()).hexdigest()[:16]
+            for c in comentarios or [] if isinstance(c, dict)]
+
+
 class SyncError(Exception):
     """`status`: código HTTP con el que respondió la otra cuenta (None si no
     hubo respuesta HTTP). `red`: no hubo respuesta (error de red o timeout)."""
@@ -131,7 +139,7 @@ class SyncError(Exception):
 
 # Esperas antes de cada reintento de una sync en fondo (hasta 3 reintentos):
 # 2.5 min de espera más lo que tarde cada intento (hasta 180 s si es timeout).
-# Falta la cola persistente: puede ser otra tarea de tareas_diarias.py.
+# Lo que ni así llega lo cuadra la corrida diaria (diaria_reenvio_documentos).
 ESPERAS_REINTENTO = (5, 30, 120)
 
 
@@ -140,6 +148,17 @@ def _reintentable(e):
     con 5xx. Un 4xx (la otra cuenta lo rechazó) o un error de aquí no cambia
     por volver a intentarlo."""
     return isinstance(e, SyncError) and (e.red or (e.status or 0) >= 500)
+
+
+def _sin_servicio(e):
+    """La otra cuenta no está (red, timeout o gateway): el cuadre diario se corta.
+    Un 500 puede ser el rechazo de un solo documento y no corta."""
+    return isinstance(e, SyncError) and (e.red or e.status in (502, 503, 504))
+
+
+# Pausa entre documentos del cuadre: suelta la fila el tiempo suficiente para que
+# entre la sync de un usuario que la esperaba (threading.Lock no respeta turno).
+PAUSA_CUADRE = 0.2
 
 
 # ------------------------------------------------------------------ cifrado
@@ -542,9 +561,10 @@ class SyncContratosMixin:
                 out.append((con, cliente_id))
         return out
 
-    def sync_documento(self, documento_id, borrado=None):
+    def sync_documento(self, documento_id, borrado=None, solo=None):
         """Dueño: deja el documento igual en las cuentas de sus clientes (o lo
-        borra allá si `borrado` trae sus answers)."""
+        borra allá si `borrado` trae sus answers). `solo`: manda nada más a esa
+        conexión, y ahí `borrado` puede ir vacío."""
         if borrado is not None:
             a = borrado
         else:
@@ -553,13 +573,14 @@ class SyncContratosMixin:
                 return []
             a = rec.get("answers") or {}
         hechos = []
-        for con, cliente_id in self._sync_conexiones_doc(a):
+        for con, cliente_id in self._sync_conexiones_doc(a) if solo is None else [(solo, "")]:
             payload = {"documento_id": str(documento_id), "answers": a, "borrar": borrado is not None}
             hechos.append({"cliente": cliente_id, "res": self.sync_llamar(con, "documento", payload)})
         return hechos
 
-    def sync_decision_documento(self, documento_id):
-        """Cliente: regresa su decisión sobre un documento del contratista."""
+    def sync_decision_documento(self, documento_id, con=None):
+        """Cliente: regresa su decisión sobre un documento del contratista. `con`:
+        su conexión, si ya se conoce."""
         f = self.ctr_f["documentos_de_cumplimiento"]
         fr = self.ctr_f["relaciones_entre_empresas"]
         rec = self._ctr_get(self.DOCUMENTOS_FORM, documento_id)
@@ -570,10 +591,11 @@ class SyncContratosMixin:
         if not propia:
             return None
         mia = str(propia["_id"])
-        rel = self._ctr_find(self.RELACIONES_FORM, {f"answers.{fr['cliente_id']}": mia,
-                                                    f"answers.{fr['contratista_id']}": str(a.get(f["dueno_empresa_id"]) or "")},
-                             one=True)
-        con = self.sync_conexion(str(rel["_id"]), "Cliente") if rel else None
+        if not con:
+            rel = self._ctr_find(self.RELACIONES_FORM, {f"answers.{fr['cliente_id']}": mia,
+                                                        f"answers.{fr['contratista_id']}": str(a.get(f["dueno_empresa_id"]) or "")},
+                                 one=True)
+            con = self.sync_conexion(str(rel["_id"]), "Cliente") if rel else None
         if not con:
             return None
         aprobacion = next((x for x in a.get(f["aprobaciones"]) or []
@@ -590,6 +612,79 @@ class SyncContratosMixin:
             "version": len(a.get(f["versiones"]) or []),
             # El cliente explica su decisión en el hilo (comment_documento).
             "comentarios": a.get(f["comentarios"]) or []})
+
+    def sync_cuadrar_documentos(self, con):
+        """Cliente: le dice al contratista qué documentos suyos tiene, para que
+        mande lo que no llegó, y le regresa las decisiones y comentarios que a él
+        le faltan. Lo corre el proceso diario: el contratista no tiene cron."""
+        f = self.ctr_f["documentos_de_cumplimiento"]
+        fr = self.ctr_f["relaciones_entre_empresas"]
+        fx = self.ctr_f["conexiones_entre_cuentas"]
+        relacion_id = (con.get("answers") or {}).get(fx["relacion_id"])
+        ra = (self._ctr_get(self.RELACIONES_FORM, relacion_id) or {}).get("answers") or {}
+        cliente_id, dueno_id = str(ra.get(fr["cliente_id"]) or ""), str(ra.get(fr["contratista_id"]) or "")
+        self._sync_olvidar_sesion(con)
+        if not cliente_id or not dueno_id:
+            raise SyncError(f"La relación {relacion_id} no existe o no tiene sus dos empresas.")
+        tengo = {}
+        for rec in self._ctr_find(self.DOCUMENTOS_FORM, {f"answers.{f['dueno_empresa_id']}": dueno_id}):
+            a = rec.get("answers") or {}
+            decision, fecha = self._sync_decision_de(a, cliente_id)
+            tengo[str(rec["_id"])] = {"id": str(rec["_id"]), "versiones": len(a.get(f["versiones"]) or []),
+                                      "decision": decision, "fecha": fecha,
+                                      "comentarios": _huellas_comentarios(f, a.get(f["comentarios"]))}
+        # Borrados aquí (LinkaForm les vacía las respuestas: no se sabe de quién eran).
+        # El contratista no los vuelve a mandar.
+        borrados = [str(r["_id"]) for r in self.cr.find(
+            {"form_id": self.DOCUMENTOS_FORM, "deleted_at": {"$exists": True}}, {"_id": 1})]
+        res = self.sync_llamar(con, "cuadrar_documentos", {"documentos": list(tengo.values()), "borrados": borrados})
+        res = res if isinstance(res, dict) else {}
+        lista = lambda k: [str(x) for x in res[k]] if isinstance(res.get(k), list) else []  # noqa: E731
+        regresadas, errores = 0, []
+        for documento_id in lista("decisiones"):
+            if documento_id not in tengo:
+                continue
+            time.sleep(PAUSA_CUADRE)
+            try:
+                with _SYNC_FILA:
+                    regresadas += bool(self.sync_decision_documento(documento_id, con))
+            except Exception as e:  # noqa: BLE001
+                errores.append({"documento": documento_id, "error": str(e)[:300]})
+                if _sin_servicio(e):  # no responde: mañana se vuelve a intentar
+                    break
+        return {**{k: int(res.get(k) or 0) for k in ("enviando", "borrando", "sin_contrato")},
+                "sin_tocar": lista("sin_tocar")[:50], "decisiones": regresadas, "errores": errores}
+
+    def _sync_olvidar_sesion(self, con):
+        """La sesión con la otra cuenta vive en memoria y nadie la renueva: el
+        cuadre diario entra de nuevo, para no fallar si ya venció."""
+        self.__dict__.get("_sync_llamadas", {}).pop(str(con["_id"]), None)
+
+    def _sync_decision_de(self, a, cliente_id):
+        """(decisión, fecha) de ese cliente en el documento."""
+        from .contratistas_documentos import DECISIONES
+
+        f = self.ctr_f["documentos_de_cumplimiento"]
+        x = next((x for x in a.get(f["aprobaciones"]) or []
+                  if str(x.get(f["aprobacion_cliente_id"]) or "") == cliente_id), {})
+        return label(DECISIONES, x.get(f["aprobacion_decision"])) or "Pendiente", str(x.get(f["aprobacion_fecha"]) or "")
+
+    def _sync_mandar_faltantes(self, con, enviar, borrar):
+        """Contratista: manda a esa conexión lo que le falta. Sin reintentos y con
+        la fila tomada por documento, para no frenar lo que suben los usuarios."""
+        bien = 0
+        self._sync_olvidar_sesion(con)
+        for documento_id, kw in [(i, {}) for i in enviar] + [(i, {"borrado": {}}) for i in borrar]:
+            time.sleep(PAUSA_CUADRE)
+            try:
+                with _SYNC_FILA:
+                    self.sync_documento(documento_id, solo=con, **kw)
+                bien += 1
+            except Exception as e:  # noqa: BLE001
+                print(f"[sync] cuadre: {documento_id} no se pudo mandar: {e}", flush=True)
+                if _sin_servicio(e):  # no responde: mañana se vuelve a intentar
+                    break
+        print(f"[sync] cuadre: {bien} de {len(enviar) + len(borrar)} documento(s) mandados", flush=True)
 
     def _sync_seguro(self, fn, *args, reintentos=False, **kw):
         """Corre fn sin dejar que un error de la otra cuenta tumbe al que llama.
@@ -616,7 +711,8 @@ class SyncContratosMixin:
         entre requests. Si la otra cuenta no responde o responde 5xx, cada paso
         se reintenta (ESPERAS_REINTENTO) con la fila tomada, para no perder el
         orden: mientras, las demás syncs del proceso esperan (2.5 min más lo
-        que tarden los intentos). Si aun así falla, solo queda en el log."""
+        que tarden los intentos). Si aun así falla queda en el log, y lo de
+        documentos lo manda la corrida diaria (sync_cuadrar_documentos)."""
         def correr():
             with _SYNC_FILA:
                 for fn, args, kw in pasos:
@@ -688,6 +784,7 @@ class SyncContratosMixin:
             "contrato": ("Contratista", self._sync_in_contrato),
             "cumplimiento": ("Contratista", self._sync_in_cumplimiento),
             "decision_documento": ("Contratista", self._sync_in_decision_documento),
+            "cuadrar_documentos": ("Contratista", self._sync_in_cuadrar_documentos),
             "aceptar_contrato": ("Cliente", self._sync_in_aceptar_contrato),
             "personal": ("Cliente", self._sync_in_personal),
             "documento": ("Cliente", self._sync_in_documento),
@@ -1020,3 +1117,80 @@ class SyncContratosMixin:
             a[f["versiones"]] = versiones
         yo._ctr_patch(yo.DOCUMENTOS_FORM, documento_id, a, "sync_decision_documento")
         return {"documento": documento_id, "estatus": estatus}
+
+    def _sync_in_cuadrar_documentos(self, yo, relacion_id, p):
+        """El cliente dice qué documentos míos tiene. Se manda en segundo plano lo
+        que le falta y se le contesta qué decisiones o comentarios me faltan a mí."""
+        f = self.ctr_f["documentos_de_cumplimiento"]
+        fr = self.ctr_f["relaciones_entre_empresas"]
+        ra = (yo._ctr_get(yo.RELACIONES_FORM, relacion_id) or {}).get("answers") or {}
+        cliente_id, dueno_id = str(ra.get(fr["cliente_id"]) or ""), str(ra.get(fr["contratista_id"]) or "")
+        propia = yo.ctr_empresa_propia()
+        if not ra:  # conectada, pero aún no llega ningún contrato con su relación
+            return {"enviando": 0, "borrando": 0, "decisiones": [], "sin_contrato": 0, "sin_tocar": []}
+        if not cliente_id or not propia or str(propia["_id"]) != dueno_id:
+            self._ctr_error("La relación de esta conexión no es de esta empresa.", 409)
+        alla = {str(d.get("id") or ""): d for d in p.get("documentos") or [] if isinstance(d, dict)}
+        mios = {str(r["_id"]): r.get("answers") or {} for r in yo._ctr_find(yo.DOCUMENTOS_FORM, {
+            f"answers.{f['dueno_empresa_id']}": dueno_id,
+            f"answers.{f['compartido_con']}.{f['compartido_con_id']}": cliente_id})}
+        borrados_alla = {str(i) for i in p.get("borrados") or []}
+        en_contrato = yo._sync_sujetos_en_contrato(relacion_id)
+        enviar, decisiones, sin_contrato, sin_tocar = [], [], 0, []
+        for documento_id, a in mios.items():
+            d = alla.get(documento_id)
+            versiones, suyas = len(a.get(f["versiones"]) or []), int((d or {}).get("versiones") or 0)
+            aqui = _huellas_comentarios(f, a.get(f["comentarios"]))
+            suyos = (d or {}).get("comentarios") or []
+            # Un hilo lleno ya no recibe comentarios: no se insiste cada día.
+            le_faltan = len(suyos) < MAX_COMENTARIOS and set(aqui) - set(suyos)
+            me_faltan = len(aqui) < MAX_COMENTARIOS and set(suyos) - set(aqui)
+            if (d is None and documento_id in borrados_alla) or versiones < suyas:
+                sin_tocar.append(documento_id)  # allá lo borraron o tienen más versiones: no se pisa
+                continue
+            # La decisión de una versión anterior no se acepta: primero le llega la nueva.
+            if d is not None and versiones == suyas:
+                suya = (d.get("decision"), str(d.get("fecha") or ""))
+                if me_faltan or (suya[0] in ("Aprobado", "Rechazado")
+                                 and suya != yo._sync_decision_de(a, cliente_id)):
+                    # Lo mío sale hasta la siguiente corrida: si se manda antes de recibir
+                    # su decisión, le pisaría el motivo del rechazo en la versión.
+                    decisiones.append(documento_id)
+                    continue
+            if d is None or versiones > suyas or le_faltan:
+                if en_contrato(a):
+                    enviar.append(documento_id)
+                else:
+                    sin_contrato += 1
+        # Lo que tiene y yo ya no comparto: solo se le pide borrar lo que borré.
+        sobran = [i for i in alla if i not in mios]
+        borrados = {str(r["_id"]) for r in yo.cr.find(
+            {"_id": {"$in": [ObjectId(i) for i in sobran if ObjectId.is_valid(i)]}, "form_id": yo.DOCUMENTOS_FORM,
+             "deleted_at": {"$exists": True}}, {"_id": 1})} if sobran else set()
+        # Si el cliente ya lo revisó no se borra (_sync_in_documento lo rechaza).
+        borrar = [i for i in sobran if i in borrados and alla[i].get("decision") not in ("Aprobado", "Rechazado")]
+        if enviar or borrar:
+            threading.Thread(target=yo._sync_mandar_faltantes, daemon=True,
+                             args=(yo.sync_conexion(relacion_id, "Contratista"), enviar, borrar)).start()
+        return {"enviando": len(enviar), "borrando": len(borrar), "decisiones": decisiones,
+                "sin_contrato": sin_contrato, "sin_tocar": sin_tocar + [i for i in sobran if i not in borrar]}
+
+    def _sync_sujetos_en_contrato(self, relacion_id):
+        """fn(answers) -> True si el cliente acepta ese documento: es de la empresa, o
+        su empleado o equipo está en un contrato de la relación (la misma regla de
+        _sync_in_documento)."""
+        f = self.ctr_f["documentos_de_cumplimiento"]
+        fc = self.ctr_f["contratos_de_servicio"]
+        ids = {"Persona": set(), "Equipo": set()}
+        for c in self._ctr_find(self.CONTRATOS_FORM, {f"answers.{fc['relacion_id']}": relacion_id}):
+            a = c.get("answers") or {}
+            ids["Persona"] |= {str(x.get(fc["empleado_id"]) or "") for x in a.get(fc["empleados"]) or []}
+            ids["Equipo"] |= {str(x.get(fc["equipo_id"]) or "") for x in a.get(fc["equipos"]) or []}
+
+        def aceptado(a):
+            tipo = label(AMBITOS_DOC, a.get(f["dueno_tipo"]))
+            if tipo not in ids:
+                return tipo in (None, "Empresa")
+            sujeto = str(a.get(f["dueno_empleado_id" if tipo == "Persona" else "dueno_equipo_id"]) or "")
+            return bool(sujeto) and sujeto in ids[tipo]
+        return aceptado
