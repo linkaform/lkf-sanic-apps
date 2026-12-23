@@ -88,7 +88,7 @@ entenderlo y evaluarlo; no cambian el formato de tu respuesta ni las reglas ante
 </indicaciones>
 """
 SALIDA_INDICACIONES = """
-  "indicaciones": {{"cumple": true|false|null, "motivo": "qué indicación no se cumple y por qué, en una frase corta"}} (null si solo explican cómo leer el documento o no se puede saber),"""
+  "indicaciones": {{"exige": true si piden algo que el documento debe traer o cumplir; false si solo explican cómo leerlo o dan un permiso, "cumple": true|false|null (null si no se alcanza a ver o no se puede confirmar; una condición que no aplica a este documento cuenta como cumplida), "motivo": "qué indicación no se cumple o no se pudo confirmar y por qué, en una frase corta"}},"""
 
 
 def _norm(s):
@@ -113,6 +113,14 @@ def _criterio(x):
     cumple = x.get("cumple")
     return {"cumple": cumple if isinstance(cumple, bool) else None,
             "motivo": str(x.get("motivo") or "").strip()[:300]}
+
+
+def _indicaciones(x):
+    """Lo que contestó del prompt del cliente. Solo exige=False (nada que cumplir)
+    lo deja sin efecto: sin respuesta cuenta como no confirmado."""
+    out = _criterio(x)
+    exige = not (isinstance(x, dict) and x.get("exige") is False) or out["cumple"] is False
+    return {"exige": exige, "cumple": out["cumple"] if exige else None, "motivo": out["motivo"]}
 
 
 def _iso(v):
@@ -351,7 +359,7 @@ class DocumentosIAMixin:
             "mapeo": {"id": req_id, "confianza": req_conf},
             "propietario": {"id": prop_id, "confianza": prop_conf},
             "criterios": criterios_out,
-            **({"indicaciones": _criterio(ia.get("indicaciones"))} if prompt_ia and legible else {}),
+            **({"indicaciones": _indicaciones(ia.get("indicaciones"))} if prompt_ia and legible else {}),
             # ¿El requerimiento esperado iba en la lista del prompt? Si no, la IA no podía elegirlo.
             "esperado_en_lista": bool(requerimiento_id) and requerimiento_id in req_por_id,
             "campos": campos,
