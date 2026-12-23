@@ -3377,12 +3377,21 @@ async def post_save_revision_ia(request: Request):
     return json({"data": response}, status=200)
 
 
+PRUEBA_IA_SEGUNDOS = 55
+
+
 @accesos_bp.post("/configuracion/probar_revision_ia")
 async def post_probar_revision_ia(request: Request):
     p = _ocr_payload(request)
-    response = await asyncio.to_thread(
-        service.probar_revision_ia, p.get("archivo"), p.get("criterios"), p.get("prompt_ia"),
-        p.get("requerimiento_id"), p.get("nombre"), p.get("ambito"))
+    try:
+        # Antes de los 60 s de RESPONSE_TIMEOUT (app/main.py), que contesta un error genérico.
+        # La lectura sigue en su hilo, pero no escribe nada.
+        response = await asyncio.wait_for(asyncio.to_thread(
+            service.probar_revision_ia, p.get("archivo"), p.get("criterios"), p.get("prompt_ia"),
+            p.get("requerimiento_id"), p.get("nombre"), p.get("ambito")), PRUEBA_IA_SEGUNDOS)
+    except asyncio.TimeoutError:
+        service._doc_error("La IA tardó demasiado en leer este documento. Intenta de nuevo o prueba con un archivo "
+                           "más ligero o con menos páginas.", 504)
     return json({"data": response}, status=200)
 
 

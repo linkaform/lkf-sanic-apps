@@ -59,7 +59,7 @@ def doc_auto_decision(lectura, umbral, hoy, vigencia_fin=None, requerimiento_id=
     dueño, vencido o un criterio del requerimiento que no se cumple. Lo dudoso
     (confianza baja, requerimiento o dueño sin reconocer, alertas de RFC o
     registro patronal, criterio sin respuesta, algo del prompt del cliente que
-    no se cumple) queda Pendiente con su motivo, para el revisor. Sin
+    no se cumple o no se pudo confirmar) queda Pendiente con su motivo, para el revisor. Sin
     evaluar_dueno (prueba de la configuración) no revisa de quién es. `hoy` y `vigencia_fin` en ISO (YYYY-MM-DD)."""
     if not umbral or not isinstance(lectura, dict):
         return None, ""
@@ -101,6 +101,9 @@ def doc_auto_decision(lectura, umbral, hoy, vigencia_fin=None, requerimiento_id=
     indicaciones = lectura.get("indicaciones") if isinstance(lectura.get("indicaciones"), dict) else {}
     if indicaciones.get("cumple") is False:
         dudas.append(f"Indicaciones del cliente: {indicaciones.get('motivo') or 'no se cumplen'}".rstrip(".") + ".")
+    elif indicaciones.get("exige") and indicaciones.get("cumple") is None:
+        dudas.append("No se pudieron confirmar las indicaciones del cliente"
+                     + (f": {indicaciones['motivo']}" if indicaciones.get("motivo") else "").rstrip(".") + ".")
     if dudas:
         return "Pendiente", " ".join(dudas)
     return "Aprobado", ""
