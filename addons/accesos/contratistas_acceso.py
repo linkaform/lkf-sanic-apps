@@ -23,7 +23,7 @@ salida quedan en la Bitácora de accesos con `codigo_qr` = id del empleado, así
 que `do_out` y el último movimiento funcionan igual que con un pase.
 """
 from .contratistas_contratos import CLASES_EQUIPO, _fecha, _int, label, opt
-from .contratistas_cumplimiento import ESTADOS_MANUALES, NO_PENDIENTE
+from .contratistas_cumplimiento import ESTADOS, ESTADOS_MANUALES, NO_PENDIENTE
 
 TIPO_PASE_EMPLEADO = "Contratista"
 # El QR del empleado lleva este prefijo para que la caseta no lo confunda con un pase.
@@ -136,6 +136,31 @@ class AccesoContratistasMixin:
             pendientes.append(detalle)
         return pendientes
 
+    def _acc_activos(self, contrato):
+        """{tipo_id: activos ligados con foto y pendientes}. Es informativo: lo que le
+        falte a un activo no detiene a la persona."""
+        fc, f = self.ctr_f["contratos_de_servicio"], self.ctr_f["cumplimiento_de_requerimientos"]
+        grupo = (contrato.get("answers") or {}).get(fc["activos"]) or []
+        if not grupo:
+            return {}
+        faltan = {}
+        if self.CUMPLIMIENTO_FORM:
+            for r in self._ctr_find(self.CUMPLIMIENTO_FORM, {
+                    f"answers.{f['contrato_id']}": str(contrato["_id"]),
+                    f"answers.{f['sujeto_equipo_id']}": {"$in": [str(g.get(fc["activo_id"])) for g in grupo]}}):
+                a = r.get("answers") or {}
+                estado = label(ESTADOS_MANUALES, a.get(f["estado_manual"])) or label(ESTADOS, a.get(f["estado"])) or "En plazo"
+                if estado not in NO_PENDIENTE:
+                    faltan.setdefault(str(a.get(f["sujeto_equipo_id"])), set()).add(a.get(f["requerimiento"]) or "")
+        out = {}
+        for g in grupo:
+            aid = str(g.get(fc["activo_id"]) or "")
+            out.setdefault(str(g.get(fc["activo_equipo_id"]) or ""), []).append({
+                "id": aid, "nombre": g.get(fc["activo"]) or "", "marca": g.get(fc["activo_marca"]) or None,
+                "modelo": g.get(fc["activo_modelo"]) or None, "serie": g.get(fc["activo_serie"]) or None,
+                "foto_url": g.get(fc["activo_foto_url"]) or None, "pendientes": sorted(faltan.get(aid, ()))})
+        return out
+
     # ---------------------------------------------------------------- API
 
     def empleado_puede_entrar(self, empleado_id):
@@ -170,9 +195,15 @@ class AccesoContratistasMixin:
             pendientes = self._acc_limitantes(c, e["id"], cache)
             ca = c.get("answers") or {}
             folio = ca.get(fc["folio"]) or ""
+            try:
+                activos = self._acc_activos(c)
+            except Exception as e:  # noqa: BLE001 (es informativo: no detiene la entrada)
+                print(f"caseta: no se pudieron leer los activos del contrato {c['_id']}: {str(e)[:200]}")
+                activos = {}
             # 2612-1869: vigencia y equipos del contrato para la pantalla de caseta.
             equipos = [{"id": str(x.get(fc["equipo_id"]) or ""), "nombre": x.get(fc["equipo"]) or "",
-                        "clase": label(CLASES_EQUIPO, x.get(fc["equipo_clase"])) or "Equipo", "cantidad": _int(x.get(fc["equipo_cantidad"]), 1)}
+                        "clase": label(CLASES_EQUIPO, x.get(fc["equipo_clase"])) or "Equipo", "cantidad": _int(x.get(fc["equipo_cantidad"]), 1),
+                        "activos": activos.get(str(x.get(fc["equipo_id"]) or ""), [])}
                        for x in ca.get(fc["equipos"]) or []]
             contratos.append({"id": str(c["_id"]), "folio": folio, "pendientes": pendientes,
                               "fin": ca.get(fc["fin"]) or None, "equipos": equipos})

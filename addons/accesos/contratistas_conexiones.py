@@ -39,6 +39,9 @@ import pytz
 import requests
 from bson import ObjectId
 
+from .candado_procesos import CandadoProcesos
+from .contratistas_invitaciones import inv_texto
+from .contratistas_registro import EMAIL_RE
 from .contratistas_sync import (
     ESTADOS_CONEXION,
     ROLES,
@@ -87,7 +90,13 @@ def _ahora():
 
 
 class ConexionesMixin:
-    """Se mezcla en Accesos junto con SyncContratosMixin."""
+    """Se mezcla en Accesos junto con SyncContratosMixin e InvitacionesMixin."""
+
+    CNX_VIGENCIA = VIGENCIA_TOKEN
+    cnx_hash = staticmethod(_hash)
+
+    def _cnx_estado(self, rec):
+        return label(ESTADOS_CONEXION, ((rec or {}).get("answers") or {}).get(self.ctr_f["conexiones_entre_cuentas"]["estado"]))
 
     def _cnx_error(self, msg, status=400):
         return self.LKFException({"title": "Conexiones", "msg": msg, "status_code": status})
@@ -98,7 +107,8 @@ class ConexionesMixin:
 
     def _cnx_de_relacion(self, relacion_id):
         fx = self.ctr_f["conexiones_entre_cuentas"]
-        return self._ctr_find(self.CONEXIONES_FORM, {f"answers.{fx['relacion_id']}": str(relacion_id)}, one=True)
+        return self._ctr_find(self.CONEXIONES_FORM, {f"answers.{fx['relacion_id']}": str(relacion_id),
+                                                     f"answers.{fx['estado']}": {"$ne": _opt("Cancelada")}}, one=True)
 
     def cnx_out(self, rec):
         """Lo que ve el front: nunca credenciales ni el hash."""
@@ -113,7 +123,19 @@ class ConexionesMixin:
             "estado": label(ESTADOS_CONEXION, a.get(fx["estado"])),
             "email_invitado": a.get(fx["email_invitado"]) or "",
             "token_vence": a.get(fx["token_vence"]) or "",
+            "vencida": self._cnx_estado(rec) in ("Invitada", "Solicitud pendiente")
+            and str(a.get(fx["token_vence"]) or "") < _ahora().strftime("%Y-%m-%d %H:%M:%S"),
+            "invitado": a.get(fx["invitado"]) or "",
+            "invitada_fecha": a.get(fx["invitada_fecha"]) or "",
+            "solicitud": self._cnx_solicitud(a),
         }
+
+    def _cnx_solicitud(self, a):
+        """Registro corto del invitado sin cuenta, o None."""
+        try:
+            return json.loads(a.get(self.ctr_f["conexiones_entre_cuentas"]["solicitud"]) or "null")
+        except ValueError:
+            return None
 
     # ------------------------------------------------- usuario de relación
 
@@ -196,9 +218,9 @@ class ConexionesMixin:
 
     # -------------------------------------------------- cuenta del cliente
 
-    def invitar_conexion(self, relacion_id, email=""):
+    def invitar_conexion(self, relacion_id, email="", mensaje="", origen=""):
         """Conexión Invitada de la relación (o token nuevo si ya estaba
-        invitada). Regresa el token: solo se ve aquí."""
+        invitada). Regresa el token: solo se ve aquí. Con correo, manda la liga."""
         self._cnx_requiere_forma()
         fx, fr = self.ctr_f["conexiones_entre_cuentas"], self.ctr_f["relaciones_entre_empresas"]
         rel = self._rel_visible(str(relacion_id or ""))
@@ -206,36 +228,44 @@ class ConexionesMixin:
         if self.ctr_empresa_activa_id() != str(ra.get(fr["cliente_id"]) or ""):
             self._cnx_error("Solo el cliente de la relación puede invitar al contratista.", 403)
         previa = self._cnx_de_relacion(rel["_id"])
-        if previa and label(ESTADOS_CONEXION, (previa.get("answers") or {}).get(fx["estado"])) != "Invitada":
+        if previa and self._cnx_estado(previa) not in ("Invitada", "Solicitud pendiente"):
             self._cnx_error("Esta relación ya tiene una conexión con la cuenta del contratista.", 409)
+        email = str(email or "").strip().lower() or ((previa or {}).get("answers") or {}).get(fx["email_invitado"]) or ""
+        if email and not EMAIL_RE.match(email):
+            self._cnx_error("Escribe un correo válido.")
         token = secrets.token_urlsafe(32)
         a = dict((previa or {}).get("answers") or {})
         a.update({
             fx["relacion_id"]: str(rel["_id"]),
             fx["relacion"]: f"{ra.get(fr['cliente']) or ''} → {ra.get(fr['contratista']) or ''}",
-            fx["rol_local"]: _opt("Cliente"), fx["estado"]: _opt("Invitada"),
-            fx["email_invitado"]: str(email or "").strip().lower(),
+            fx["rol_local"]: _opt("Cliente"), fx["estado"]: a.get(fx["estado"]) or _opt("Invitada"),
+            fx["email_invitado"]: email,
+            fx["invitado"]: ra.get(fr["contratista"]) or "", fx["mensaje"]: inv_texto(mensaje, 500),
+            fx["invitada_fecha"]: _ahora().strftime("%Y-%m-%d %H:%M:%S"),
             fx["token_hash"]: _hash(token),
-            fx["token_vence"]: (_ahora() + VIGENCIA_TOKEN).strftime("%Y-%m-%d %H:%M:%S"),
+            fx["token_vence"]: (_ahora() + self.inv_vigencia(a)).strftime("%Y-%m-%d %H:%M:%S"),
         })
         yo = self.sync_yo_remoto()
         conexion_id = str(previa["_id"]) if previa else str(ObjectId())
         yo.upsert(self.CONEXIONES_FORM, conexion_id, a, "invitar_conexion")
         return {"conexion": self.cnx_out(self._ctr_get(self.CONEXIONES_FORM, conexion_id)),
-                "cuenta": self.sync_mi_cuenta(), "token": token}
+                "cuenta": self.sync_mi_cuenta(), "token": token,
+                **self._inv_correo(a, self.sync_mi_cuenta(), conexion_id, token, origen)}
 
-    def _cnx_invitacion(self, conexion_id, token):
-        """Conexión Invitada cuyo token es este y no ha vencido."""
+    def _cnx_invitacion(self, conexion_id, token, usada=False):
+        """Conexión Invitada (o con su Solicitud de cuenta) cuyo token es este y no ha
+        vencido. `usada`: también la ya Aceptada con él, para repetir un canje cuya
+        respuesta no llegó (quien la usa revisa que sea la misma cuenta)."""
         self._cnx_requiere_forma()
         fx = self.ctr_f["conexiones_entre_cuentas"]
         rec = self._ctr_get(self.CONEXIONES_FORM, str(conexion_id or ""))
         a = (rec or {}).get("answers") or {}
-        if (not rec or not token or label(ESTADOS_CONEXION, a.get(fx["estado"])) != "Invitada"
+        if (not rec or not token or self._cnx_estado(rec) not in ("Invitada", "Solicitud pendiente", *(("Aceptada",) if usada else ()))
                 or not secrets.compare_digest(str(a.get(fx["token_hash"]) or ""), _hash(token))):
             self._cnx_error("La invitación no es válida o ya se usó.", 404)
         vence = datetime.strptime(a.get(fx["token_vence"]) or "1970-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
         if pytz.utc.localize(vence) < _ahora():
-            self._cnx_error("La invitación venció. Pide al cliente una liga nueva.", 410)
+            self._cnx_error("La invitación venció. Pide una liga nueva.", 410)
         return rec
 
     def _cnx_privada(self, token_hash):
@@ -249,12 +279,23 @@ class ConexionesMixin:
         """Pública (con token): lo que el contratista necesita para decidir."""
         fr = self.ctr_f["relaciones_entre_empresas"]
         fx = self.ctr_f["conexiones_entre_cuentas"]
-        a = self._cnx_invitacion(conexion_id, token).get("answers") or {}
+        rec = self._cnx_invitacion(conexion_id, token, usada=True)
+        a = rec.get("answers") or {}
         rel = self._ctr_get(self.RELACIONES_FORM, a.get(fx["relacion_id"]))
         ra = (rel or {}).get("answers") or {}
-        return {"cuenta": self.sync_mi_cuenta(), "relacion_id": str((rel or {}).get("_id") or ""),
-                "relacion_folio": ra.get(fr["folio"]) or "", "cliente": ra.get(fr["cliente"]) or "",
-                "contratista": ra.get(fr["contratista"]) or "",
+        invita = label(ROLES, a.get(fx["rol_local"])) or "Cliente"
+        cliente, contratista, empresa = ra.get(fr["cliente"]) or "", ra.get(fr["contratista"]) or "", None
+        if not rel:  # invitación por correo: la relación nace al aceptar
+            empresa = self.cnx_datos_empresa(self.ctr_empresa_propia() or {"_id": ""})
+            cliente, contratista = empresa["razon_social"], a.get(fx["invitado"]) or ""
+            if invita == "Contratista":
+                cliente, contratista = contratista, cliente
+        return {"cuenta": self.sync_mi_cuenta(), "relacion_id": a.get(fx["relacion_id"]) or "",
+                "relacion_folio": ra.get(fr["folio"]) or "", "cliente": cliente, "contratista": contratista,
+                "invita": invita, "invitado": {"razon_social": a.get(fx["invitado"]) or "", "email": a.get(fx["email_invitado"]) or ""},
+                "solicitud": self._cnx_estado(rec) == "Solicitud pendiente",
+                "aceptada": self._cnx_estado(rec) == "Aceptada",
+                **({"empresa": empresa} if invita == "Contratista" else {}),
                 "llave": _x25519_publica(self._cnx_privada(a.get(fx["token_hash"])))}
 
     def _cnx_otra_relacion_conectada(self, rel, cuenta):
@@ -286,10 +327,23 @@ class ConexionesMixin:
         return None
 
     def canjear_invitacion(self, conexion_id, token, credenciales, llave):
-        """Pública (con token). El contratista manda su usuario de relación; se
-        entra con él para saber de qué cuenta es. Regresa el nuestro."""
+        """Pública (con token). Una a la vez por conexión: dos canjes traslapados
+        dejarían credenciales distintas en cada cuenta."""
+        self._cnx_invitacion(conexion_id, token, usada=True)  # sin liga válida no se toma el candado
+        with self.cnx_candado(conexion_id):
+            return self._cnx_canjear(conexion_id, token, credenciales, llave)
+
+    @staticmethod
+    def cnx_candado(conexion_id):
+        return CandadoProcesos(f"canje_{ObjectId(str(conexion_id))}")
+
+    def _cnx_canjear(self, conexion_id, token, credenciales, llave):
+        """El contratista manda su usuario de relación; se
+        entra con él para saber de qué cuenta es. Regresa el nuestro.
+        Se puede repetir con el mismo token desde la misma cuenta: si la respuesta
+        se perdió, aquí ya quedó Aceptada y allá no."""
         fx, fr, fe = (self.ctr_f[k] for k in ("conexiones_entre_cuentas", "relaciones_entre_empresas", "empresas"))
-        rec = self._cnx_invitacion(conexion_id, token)
+        rec = self._cnx_invitacion(conexion_id, token, usada=True)
         try:
             secreto = _x25519_secreto(self._cnx_privada((rec.get("answers") or {}).get(fx["token_hash"])), llave)
             cred = json.loads(sync_descifrar(credenciales, secreto, "canje"))
@@ -305,8 +359,19 @@ class ConexionesMixin:
             self._cnx_error("No se puede conectar una cuenta consigo misma.", 400)
 
         a = dict(rec.get("answers") or {})
+        if self._cnx_estado(rec) == "Aceptada" and (str(a.get(fx["cuenta_remota"]) or "") != cuenta
+                                                    or a.get(fx["usuario_saliente"]) != cred.get("username")):
+            self._cnx_error("La invitación no es válida o ya se usó.", 404)
+        if label(ROLES, a.get(fx["rol_local"])) != "Cliente":
+            self._cnx_error("Esta invitación la acepta un cliente, no un contratista.", 409)
         rel = self._ctr_get(self.RELACIONES_FORM, a.get(fx["relacion_id"]))
+        if not rel:  # invitación por correo: la empresa y la relación nacen ahora
+            datos = {**(cred.get("empresa") if isinstance(cred.get("empresa"), dict) else {}), "id": cred.get("empresa_id")}
+            a[fx["relacion_id"]] = self.cnx_relacion_con_contratista(a.get(fx["relacion_id"]), datos, cuenta)
+            self.cnx_liberar_relacion(a[fx["relacion_id"]], rec["_id"])
+            rel = self._ctr_get(self.RELACIONES_FORM, a[fx["relacion_id"]])
         ra = (rel or {}).get("answers") or {}
+        a[fx["relacion"]] = f"{ra.get(fr['cliente']) or ''} → {ra.get(fr['contratista']) or ''}"
         emp = self._ctr_get(self.EMPRESAS_FORM, ra.get(fr["contratista_id"]))
         previa = str(((emp or {}).get("answers") or {}).get(fe["cuenta_id"]) or "")
         if previa and previa != cuenta:
@@ -330,8 +395,7 @@ class ConexionesMixin:
             fx["cuenta_remota"]: cuenta, fx["estado"]: _opt("Aceptada"),
             fx["usuario_entrante_id"]: user_id, fx["usuario_entrante"]: username,
             fx["usuario_saliente"]: cred["username"], fx["api_key_saliente"]: self.sync_guardar_api_key(cred["api_key"]),
-            fx["token_hash"]: "", fx["token_vence"]: "",
-        })
+        })  # el token se queda hasta que vence: solo sirve para repetir desde esa misma cuenta
         yo = self.sync_yo_remoto()
         yo.upsert(self.CONEXIONES_FORM, str(rec["_id"]), a, "canjear_invitacion")
         if emp and not previa:
@@ -470,7 +534,8 @@ class ConexionesMixin:
         inv = self._cnx_llamar_publico(cuenta, "ver_invitacion", {"conexion_id": conexion_id, "token": token}) or {}
         previa = self._cnx_de_relacion(inv.get("relacion_id")) if getattr(self, "CONEXIONES_FORM", None) else None
         fx = self.ctr_f["conexiones_entre_cuentas"]
-        ya = bool(previa) and label(ESTADOS_CONEXION, (previa.get("answers") or {}).get(fx["estado"])) == "Aceptada"
+        # Termina la conexión quien invitó como contratista: ahí manda lo de su cuenta.
+        ya = bool(inv.get("aceptada")) if inv.get("invita") == "Contratista" else self._cnx_estado(previa) == "Aceptada"
         return {**{k: v for k, v in inv.items() if k != "llave"}, "ya_conectada": ya}
 
     def aceptar_conexion(self, cuenta, conexion_id, token):
@@ -483,7 +548,17 @@ class ConexionesMixin:
         propia = self.ctr_empresa_propia()
         if not propia or self.ctr_empresa_activa_id() != str(propia["_id"]):
             self._cnx_error("Solo un usuario de la empresa de esta cuenta puede aceptar la conexión.", 403)
+        return self._cnx_aceptar(cuenta, conexion_id, token)
+
+    def _cnx_aceptar(self, cuenta, conexion_id, token, mia_rec=None):
+        """`mia_rec`: la invitación que esta cuenta mandó a su cliente (espejo)."""
+        fx = self.ctr_f["conexiones_entre_cuentas"]
+        propia = self.ctr_empresa_propia()
         inv = self._cnx_llamar_publico(cuenta, "ver_invitacion", {"conexion_id": conexion_id, "token": token}) or {}
+        if inv.get("invita") == "Contratista":
+            if mia_rec:
+                self._cnx_error("La invitación del cliente no es válida.", 409)
+            return self.cnx_aceptar_como_cliente(inv, cuenta, conexion_id, token)
         relacion_id = str(inv.get("relacion_id") or "")
         if not relacion_id or not inv.get("llave"):
             self._cnx_error("La invitación no trae la relación o la llave de la cuenta del cliente.", 502)
@@ -497,10 +572,13 @@ class ConexionesMixin:
         if previa and label(ESTADOS_CONEXION, (previa.get("answers") or {}).get(fx["estado"])) == "Aceptada":
             self._cnx_error("Ya estás conectado con esta cuenta.", 409)
 
-        username = _usuario(self.sync_mi_cuenta(), cuenta, inv.get('relacion_folio') or relacion_id[-6:])
+        # De la conexión, no de la relación: su folio aparece hasta que el canje la crea, y
+        # al reintentar daría de alta otro usuario (y otra licencia).
+        username = _usuario(self.sync_mi_cuenta(), cuenta, str(conexion_id)[-6:])
         user_id, api_key = self.cnx_alta_usuario(username, f"Sync cuenta {cuenta} · {inv.get('cliente') or ''}")
         # empresa_id: el cliente le pone ese _id a su registro de esta empresa.
-        mias = {"username": username, "api_key": api_key, "empresa_id": str(propia["_id"])}
+        mias = {"username": username, "api_key": api_key, "empresa_id": str(propia["_id"]),
+                "empresa": self.cnx_datos_empresa(propia)}
         res = self._cnx_llamar_publico(cuenta, "canjear_invitacion", {
             "conexion_id": conexion_id, "token": token, "llave": _x25519_publica(mia),
             "credenciales": sync_cifrar(json.dumps(mias), secreto, "canje")}) or {}
@@ -509,8 +587,12 @@ class ConexionesMixin:
         except (SyncError, ValueError, TypeError):
             self._cnx_error("La cuenta del cliente respondió sin credenciales válidas.", 502)
 
+        # El cliente ya tenía una relación con esta empresa: la conexión es de esa.
+        relacion_id = str(res.get("relacion_id") or relacion_id)
+        previa = mia_rec or self._cnx_de_relacion(relacion_id)
         a = dict((previa or {}).get("answers") or {})
         a.update({
+            fx["invitado"]: a.get(fx["invitado"]) or inv.get("cliente") or "",
             fx["relacion_id"]: relacion_id, fx["relacion"]: res.get("relacion") or "",
             fx["cuenta_remota"]: cuenta, fx["rol_local"]: _opt("Contratista"), fx["estado"]: _opt("Aceptada"),
             fx["usuario_entrante_id"]: user_id, fx["usuario_entrante"]: username,
@@ -536,7 +618,9 @@ class ConexionesMixin:
         self._cnx_requiere_forma()
         fx = self.ctr_f["conexiones_entre_cuentas"]
         mi_empresa = self.ctr_empresa_activa_id()
-        match = {f"answers.{fx['relacion_id']}": str(relacion_id)} if relacion_id else {}
+        match = {f"answers.{fx['estado']}": {"$ne": _opt("Cancelada")}}
+        if relacion_id:
+            match[f"answers.{fx['relacion_id']}"] = str(relacion_id)
         out = []
         for rec in self._ctr_find(self.CONEXIONES_FORM, match):
             rid = (rec.get("answers") or {}).get(fx["relacion_id"])
@@ -557,7 +641,7 @@ class ConexionesMixin:
         if not rec:
             self._cnx_error("La conexión no existe.", 404)
         a = dict(rec.get("answers") or {})
-        if label(ESTADOS_CONEXION, a.get(fx["estado"])) == "Invitada":
+        if self._cnx_estado(rec) not in ("Aceptada", "Suspendida"):
             self._cnx_error("La conexión todavía no se acepta.", 409)
         self._rel_visible(a.get(fx["relacion_id"]))
         a[fx["estado"]] = _opt(estado)

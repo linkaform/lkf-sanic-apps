@@ -567,7 +567,7 @@ class DocumentosMixin:
                       f["dueno_empleado"]: (e.get("answers") or {}).get(emp.employee_fields["worker_name"]) or ""})
         if tipo == "Equipo":
             if not dueno.get("equipo_id"):
-                self._doc_error("Falta el equipo dueño del documento.")
+                self._doc_error("Falta el activo dueño del documento.")
             a.update({f["dueno_equipo_id"]: str(dueno["equipo_id"]), f["dueno_equipo"]: str(dueno.get("equipo_nombre") or "")})
         if d.get("requerimiento_id"):
             req_id = str(d["requerimiento_id"])

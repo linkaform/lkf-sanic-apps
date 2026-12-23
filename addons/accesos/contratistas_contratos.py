@@ -52,6 +52,7 @@ EVENTO_POR_CAMPO = [
     ("equipos", "Equipos"),
     ("servicios", "Servicios"),
     ("empleados", "Empleados"),
+    ("activos", "Equipos"),
     ("monto", "Monto"),
     ("inicio", "Vigencia"),
     ("fin", "Vigencia"),
@@ -298,6 +299,14 @@ class ContratosMixin:
                    if g.get(f["empleado_ubicacion_id"]) else {}),
                 "fecha_alta": g.get(f["empleado_fecha_alta"]) or "",
             } for g in grupo("empleados")],
+            # Activos reales con los que el contratista cubre cada tipo de `equipos`.
+            "activos": [{
+                "activo": {"id": str(g.get(f["activo_id"]) or ""), "nombre": g.get(f["activo"]) or ""},
+                "equipo": {"id": str(g.get(f["activo_equipo_id"]) or ""), "nombre": g.get(f["activo_equipo"]) or ""},
+                "marca": g.get(f["activo_marca"]) or None, "modelo": g.get(f["activo_modelo"]) or None,
+                "serie": g.get(f["activo_serie"]) or None, "foto_url": g.get(f["activo_foto_url"]) or None,
+                "fecha_alta": g.get(f["activo_fecha_alta"]) or "",
+            } for g in grupo("activos")],
             "recurrencia": self._ctr_recurrencia_out(a),
             "estatus": label(ESTATUS, a.get(f["estatus"])) or "En documentación",
             "motivo_estatus": a.get(f["motivo_estatus"]) or None,
@@ -536,7 +545,7 @@ class ContratosMixin:
 
     def _ctr_eventos_cambio(self, antes_out, despues_out):
         """Un evento por grupo de cambio (Monto, Vigencia, Perfiles…); el resto, Modificatorio."""
-        cambios = [k for k in CAMPOS_EDITABLES if antes_out.get(k) != despues_out.get(k)]
+        cambios = [k for k in [*CAMPOS_EDITABLES, "activos"] if antes_out.get(k) != despues_out.get(k)]
         eventos, usados = {}, set()
         for campo, evento in EVENTO_POR_CAMPO:
             if campo in cambios:
@@ -608,9 +617,9 @@ class ContratosMixin:
         mi_empresa = self.ctr_empresa_activa_id()
         rel = self._ctr_relacion_visible(contrato.get("relacion"), mi_empresa)
         f = self.ctr_f["contratos_de_servicio"]
-        a = {f[k]: None for k in f if k not in ("servicios", "perfiles", "equipos", "ubicaciones", "empleados")
-             and not k.startswith(("servicio_", "perfil_", "equipo_", "ubicacion_", "empleado_"))}
-        a.update({f["servicios"]: [], f["perfiles"]: [], f["equipos"]: [], f["ubicaciones"]: [], f["empleados"]: []})
+        a = {f[k]: None for k in f if k not in ("servicios", "perfiles", "equipos", "ubicaciones", "empleados", "activos")
+             and not k.startswith(("servicio_", "perfil_", "equipo_", "ubicacion_", "empleado_", "activo_"))}
+        a.update({f["servicios"]: [], f["perfiles"]: [], f["equipos"]: [], f["ubicaciones"]: [], f["empleados"]: [], f["activos"]: []})
         a.update(self._ctr_answers_in(contrato))
         self._ctr_validar(a)
         folio = self._ctr_siguiente_folio()
