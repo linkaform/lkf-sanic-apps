@@ -2722,15 +2722,23 @@ async def post_aceptar_contrato(request: Request):
 @accesos_bp.post("/conexiones/<op>")
 async def post_conexiones(request: Request, op: str):
     """Invitación y alta de Conexiones entre cuentas (conexiones_sdk.py).
-    ver_invitacion y canjear son públicas: las protege el token de la liga."""
+    ver_invitacion, canjear, solicitar_cuenta y completar_invitacion son públicas:
+    las protege el token de la liga."""
     p = _ocr_payload(request)
     ops = {
-        "invitar_conexion": lambda: service.invitar_conexion(p.get("relacion_id"), p.get("email")),
+        "invitar_conexion": lambda: service.invitar_conexion(p.get("relacion_id"), p.get("email"), p.get("mensaje"), p.get("origen")),
         "ver_invitacion": lambda: service.ver_invitacion(p.get("conexion_id"), p.get("token")),
         "canjear_invitacion": lambda: service.canjear_invitacion(p.get("conexion_id"), p.get("token"), p.get("credenciales"), p.get("llave")),
         "revisar_invitacion": lambda: service.revisar_invitacion(p.get("cuenta"), p.get("conexion_id"), p.get("token")),
         "aceptar_conexion": lambda: service.aceptar_conexion(p.get("cuenta"), p.get("conexion_id"), p.get("token")),
         "list_conexiones": lambda: service.list_conexiones(p.get("relacion_id")),
+        "invitar_empresa": lambda: service.invitar_empresa(p.get("direccion"), p.get("invitacion"), p.get("origen")),
+        "reenviar_invitacion": lambda: service.reenviar_invitacion(p.get("conexion_id"), p.get("origen")),
+        "cancelar_invitacion": lambda: service.cancelar_invitacion(p.get("conexion_id")),
+        "list_invitaciones": lambda: service.list_invitaciones(p.get("direccion")),
+        "solicitar_cuenta": lambda: service.solicitar_cuenta(p.get("conexion_id"), p.get("token"), p.get("solicitud")),
+        "completar_invitacion": lambda: service.completar_invitacion(
+            p.get("conexion_id"), p.get("token"), p.get("cuenta_cliente"), p.get("conexion_cliente"), p.get("token_cliente")),
         "estado_conexion": lambda: service.estado_conexion(p.get("conexion_id"), p.get("estado")),
     }
     if op not in ops:
@@ -2966,6 +2974,7 @@ _act_ruta("update_activo", "activo_id", "cambios")
 _act_ruta("change_estado_activo", "activo_id", "estado")
 _act_ruta("delete_activo", "activo_id")
 _act_ruta("list_concesiones_activo", "activo_id")
+_act_ruta("ligar_activos_contrato", "contrato_id", "equipo_id", "activo_ids")
 _act_ruta("analizar_foto_activo", "archivo")
 _act_ruta("list_mantenimientos", "activo_id")
 _act_ruta("save_mantenimiento", "mantenimiento", "mantenimiento_id")

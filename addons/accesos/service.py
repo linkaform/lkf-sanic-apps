@@ -71,6 +71,8 @@ from .contratistas_empresa import EmpresaMixin
 from .contratistas_sesiones import SesionesMixin
 from .contratistas_cumplimiento_documental import CumplimientoDocumentalMixin
 from .contratistas_activos import ActivosMixin
+from .contratistas_contrato_activos import ActivosContratoMixin
+from .contratistas_invitaciones import InvitacionesMixin
 from .contratistas_notificaciones import NotificacionesMixin
 from .contratistas_sanciones import SancionesMixin
 from .contratistas_mapeo import MapeoMixin
@@ -81,7 +83,7 @@ from .tareas_diarias import TareasDiariasMixin
 
 
 # class Accesos(Employee, Location, Vehiculo, base.LKF_Base):
-class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosMixin, CumplimientoDocumentalMixin, SesionesMixin, EmpresaMixin, EmpleadosMixin, RecursosMixin, RequerimientosMixin, DocumentosMixin, RegistroMixin, DocumentosIAMixin, CumplimientoMixin, RelacionesMixin, ContratosMixin, FacetSearchMixin, OcrMixin, AccesosModel):
+class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, InvitacionesMixin, SyncContratosMixin, MapeoMixin, SancionesMixin, NotificacionesMixin, ActivosContratoMixin, ActivosMixin, CumplimientoDocumentalMixin, SesionesMixin, EmpresaMixin, EmpleadosMixin, RecursosMixin, RequerimientosMixin, DocumentosMixin, RegistroMixin, DocumentosIAMixin, CumplimientoMixin, RelacionesMixin, ContratosMixin, FacetSearchMixin, OcrMixin, AccesosModel):
 
     def __init__(self, settings, folio_solicitud=None, sys_argv=None, use_api=False, **kwargs):
         #--Variables

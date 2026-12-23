@@ -43,7 +43,7 @@ from linkaform_api import lkf_models, utils
 
 AMBITOS_DOC = ["Empresa", "Persona", "Equipo"]
 ROLES = ["Cliente", "Contratista"]
-ESTADOS_CONEXION = ["Invitada", "Aceptada", "Suspendida"]
+ESTADOS_CONEXION = ["Invitada", "Aceptada", "Suspendida", "Solicitud pendiente", "Cancelada"]
 SCRIPT_SYNC = "sync_sdk.py"
 
 
@@ -488,8 +488,8 @@ class SyncContratosMixin:
     # Personal del contrato (contratista -> cliente). En un contrato con
     # conexión, quién lo cubre lo decide el contratista: manda sus renglones de
     # empleados y una copia mínima de cada empleado (mismo ObjectID) para que el
-    # motor del cliente le pida sus documentos. Equipos no: sus documentos se
-    # ligan al equipo del contrato, que ya es del catálogo del cliente.
+    # motor del cliente le pida sus documentos. Los activos van solo como
+    # renglón del contrato, con su foto: el cliente no guarda su registro.
 
     _SYNC_CAMPOS_EMPLEADO = ("worker_name", "curp", "rfc", "nss", "picture", "estatus_dentro_empresa")
 
@@ -515,12 +515,14 @@ class SyncContratosMixin:
                 personas.append({"id": eid, "answers": {ef[k]: ea.get(ef[k]) for k in self._SYNC_CAMPOS_EMPLEADO
                                                         if ea.get(ef[k]) not in (None, "", [])}})
         res = self.sync_llamar(con, "personal", {"contrato_id": str(contrato_id), "empleados": renglones,
-                                                 "personas": personas})
+                                                 "personas": personas, "activos": a.get(fc["activos"]) or []})
         # Los documentos que subió antes de ligarlos no pudieron llegar: se reenvían.
         fd = self.ctr_f["documentos_de_cumplimiento"]
-        if personas and self.DOCUMENTOS_FORM:
-            for d in self._ctr_find(self.DOCUMENTOS_FORM, {f"answers.{fd['dueno_empleado_id']}":
-                                                           {"$in": [x["id"] for x in personas]}}):
+        activos = [str(g.get(fc["activo_id"])) for g in a.get(fc["activos"]) or [] if g.get(fc["activo_id"])]
+        if (personas or activos) and self.DOCUMENTOS_FORM:
+            for d in self._ctr_find(self.DOCUMENTOS_FORM, {"$or": [
+                    {f"answers.{fd['dueno_empleado_id']}": {"$in": [x["id"] for x in personas]}},
+                    {f"answers.{fd['dueno_equipo_id']}": {"$in": activos}}]}):
                 self._sync_seguro(self.sync_documento, str(d["_id"]))
         return res
 
@@ -539,10 +541,21 @@ class SyncContratosMixin:
         self._sync_en_fondo((self.sync_personal_a_cliente, (str(contrato_id),), {}))
         return out
 
+    def ligar_activos_contrato(self, contrato_id, equipo_id, activo_ids):
+        out = super().ligar_activos_contrato(contrato_id, equipo_id, activo_ids)
+        self._sync_en_fondo((self.sync_personal_a_cliente, (str(contrato_id),), {}))
+        return out
+
+    def _cact_refrescar(self, activo_id):
+        contratos = super()._cact_refrescar(activo_id)
+        if contratos:
+            self._sync_en_fondo(*[(self.sync_personal_a_cliente, (c,), {}) for c in contratos])
+        return contratos
+
     # Documentos. El dueño (contratista) manda el documento a cada cliente con
     # quien lo comparte; el cliente regresa solo su decisión. Los de persona y
-    # equipo llegan solo si allá existe su dueño (empleado que el contratista
-    # mandó con sync_personal_a_cliente; equipo del catálogo del cliente).
+    # equipo llegan solo si allá está su dueño en el contrato (empleado o activo
+    # que el contratista mandó con sync_personal_a_cliente, o tipo de activo).
 
     def _sync_conexiones_doc(self, a):
         """[(conexión, cliente_id)] de los clientes a donde va un documento mío."""
@@ -879,6 +892,8 @@ class SyncContratosMixin:
             ea_prev = existente.get("answers") or {}
             ca[fc["estatus_manual"]] = ea_prev.get(fc["estatus_manual"])
             ca[fc["estatus"]] = ea_prev.get(fc["estatus"])
+            # Los activos los liga esta cuenta: manda lo de aquí.
+            ca[fc["activos"]] = ea_prev.get(fc["activos"]) or []
         else:
             ca[fc["estatus_manual"]] = _opt("Pendiente")
             ca[fc["estatus"]] = _opt("Pendiente")
@@ -1010,10 +1025,42 @@ class SyncContratosMixin:
             if not existente or any(ea.get(k) != v for k, v in nuevo.items()):
                 remoto.upsert(emp.EMPLEADOS, eid, {k: v for k, v in nuevo.items() if v not in (None, "", [])},
                               "sync_empleado")
-        if (a.get(fc["empleados"]) or []) != renglones:
-            yo._ctr_guardar_cambio(rec, {fc["empleados"]: renglones}, "sync_personal")
+        cambios = {fc["empleados"]: renglones}
+        # Un contratista con una versión anterior no manda `activos`: no se tocan.
+        if p.get("activos") is not None:
+            cambios[fc["activos"]] = self._sync_activos_in(yo, a, p["activos"], hoy)
+        if any((a.get(k) or []) != v for k, v in cambios.items()):
+            yo._ctr_guardar_cambio(rec, cambios, "sync_personal")
         return {"contrato": contrato_id, "empleados": len({r[fc["empleado_id"]] for r in renglones}),
                 "renglones": len(renglones)}
+
+    _SYNC_CAMPOS_ACTIVO = ("activo", "activo_marca", "activo_modelo", "activo_serie", "activo_foto_url")
+
+    def _sync_activos_in(self, yo, a, activos, hoy):
+        """Renglones de activos rehechos con los tipos que pide este contrato: de la
+        otra cuenta solo cuentan los datos que se muestran y la fecha de alta."""
+        fc = self.ctr_f["contratos_de_servicio"]
+        tipos = {str(g.get(fc["equipo_id"]) or ""): g.get(fc["equipo"]) or "" for g in a.get(fc["equipos"]) or []}
+        previos = {str(g.get(fc["activo_id"]) or ""): g for g in a.get(fc["activos"]) or []}
+        out, vistos = [], set()
+        for g in activos:
+            aid, tid = str(g.get(fc["activo_id"]) or ""), str(g.get(fc["activo_equipo_id"]) or "")
+            # Uno inválido se omite: aquí también llega el personal, y un activo no
+            # puede dejar a la gente sin acceso (p. ej. el cliente quitó ese tipo).
+            if not aid or aid in vistos or tid not in tipos:
+                print(f"[sync] activo {aid or 'sin id'} omitido en el contrato {a.get(fc['folio'])}: tipo {tid}")
+                continue
+            vistos.add(aid)
+            alta = str(g.get(fc["activo_fecha_alta"]) or "")[:10]
+            if not alta or alta > hoy:
+                alta = str((previos.get(aid) or {}).get(fc["activo_fecha_alta"]) or hoy)
+            datos = {fc[k]: str(g[fc[k]])[:1000] for k in self._SYNC_CAMPOS_ACTIVO if g.get(fc[k])}
+            datos.setdefault(fc["activo"], "Activo sin nombre")
+            if not str(datos.get(fc["activo_foto_url"]) or "https://").startswith("https://"):
+                datos.pop(fc["activo_foto_url"])
+            out.append({fc["activo_id"]: aid, fc["activo_equipo_id"]: tid, fc["activo_equipo"]: tipos[tid],
+                        fc["activo_fecha_alta"]: alta, **datos})
+        return out
 
     def _sync_in_documento(self, yo, relacion_id, p):
         from .contratistas_documentos import DECISIONES
@@ -1053,16 +1100,19 @@ class SyncContratosMixin:
         tipo = label(AMBITOS_DOC, x.get(f["dueno_tipo"]))
         if tipo in ("Persona", "Equipo"):
             # Su dueño tiene que estar en un contrato de esta relación: el
-            # empleado (llegó con sync_personal_a_cliente, mismo ObjectID) o el
-            # equipo (recurso del catálogo de este cliente).
+            # empleado (llegó con sync_personal_a_cliente, mismo ObjectID), el
+            # activo ligado (llegó igual) o el tipo de activo del contrato.
             fc = self.ctr_f["contratos_de_servicio"]
             if tipo == "Persona":
                 grupo, campo, dueno_doc = fc["empleados"], fc["empleado_id"], f["dueno_empleado_id"]
             else:
                 grupo, campo, dueno_doc = fc["equipos"], fc["equipo_id"], f["dueno_equipo_id"]
             sujeto = str(x.get(dueno_doc) or "")
+            en_grupo = [{f"answers.{grupo}.{campo}": sujeto}]
+            if tipo == "Equipo":
+                en_grupo.append({f"answers.{fc['activos']}.{fc['activo_id']}": sujeto})
             if not sujeto or not yo._ctr_find(yo.CONTRATOS_FORM, {f"answers.{fc['relacion_id']}": relacion_id,
-                                                                  f"answers.{grupo}.{campo}": sujeto}, one=True):
+                                                                  "$or": en_grupo}, one=True):
                 self._ctr_error(f"El {tipo.lower()} del documento no está en ningún contrato con este cliente.", 409)
         elif tipo not in (None, "Empresa"):
             self._ctr_error(f"Ámbito de documento no válido: {tipo}", 400)
@@ -1210,6 +1260,7 @@ class SyncContratosMixin:
             a = c.get("answers") or {}
             ids["Persona"] |= {str(x.get(fc["empleado_id"]) or "") for x in a.get(fc["empleados"]) or []}
             ids["Equipo"] |= {str(x.get(fc["equipo_id"]) or "") for x in a.get(fc["equipos"]) or []}
+            ids["Equipo"] |= {str(x.get(fc["activo_id"]) or "") for x in a.get(fc["activos"]) or []}
 
         def aceptado(a):
             tipo = label(AMBITOS_DOC, a.get(f["dueno_tipo"]))

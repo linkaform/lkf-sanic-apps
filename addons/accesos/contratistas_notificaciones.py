@@ -99,7 +99,7 @@ class NotificacionesMixin:
         # Lo pendiente de un año anterior se sigue avisando con su año.
         anios = sorted({p["clave"][:4] if p["clave"] != "unico" else str(anio)
                         for g in incumplimientos for p in g["periodos"]}) or [str(anio)]
-        lineas = [saludo, "", f"{cliente} te avisa que estas obligaciones no se cumplieron en {' y '.join(anios)}:", ""]
+        lineas = [saludo, "", f"{cliente} te avisa que estos requerimientos no se cumplieron en {' y '.join(anios)}:", ""]
         for g in incumplimientos:
             periodos = ", ".join(f"{p['clave'] if p['clave'] != 'unico' else 'vigente'}"
                                  f"{' (' + p['sujeto'] + ')' if p.get('sujeto') else ''}: {p['estado']}"
@@ -157,7 +157,7 @@ class NotificacionesMixin:
                 "ultima_notificacion": self.ntf_ultima(a),
             })
         con = [x for x in items if x["total"]]
-        generico = (f"{cliente} te avisa que tienes obligaciones de cumplimiento pendientes en {anio}. "
+        generico = (f"{cliente} te avisa que tienes requerimientos pendientes en {anio}. "
                     "Revisa el detalle en tu portal de Clave 10 y sube o corrige los documentos para regularizarte.")
         return {"items": items, "con_incumplimientos": len(con),
                 "mensaje_sugerido": con[0]["mensaje_sugerido"] if len(con) == 1 else generico}

@@ -10,7 +10,7 @@ requerimientos").
 - Requerimientos de un contrato = los de sus servicios + perfiles + equipos,
   menos los excluidos de cada renglón. Ámbito Empresa aplica al contratista,
   Persona a cada empleado ligado (según su perfil; los de servicio a todos),
-  Equipo a cada renglón de equipo (los activos reales son de ME-08).
+  Equipo a cada activo ligado al tipo (o al tipo, si no hay ninguno).
 - Los requerimientos asignados a la relación generan filas con contrato vacío.
 - Los homologados en el mapeo del contrato (ME-13) cuentan como de sus servicios.
 - Periodos: único / por vigencia = una fila "unico"; por periodo = los
@@ -260,13 +260,20 @@ class CumplimientoMixin:
             alta = _fecha(e.get(fc["empleado_fecha_alta"])) or ini
             for r in reqs(self._cum_reqs_recurso(perfil_id, cache) + servicio_reqs, "Persona", excl):
                 agregar(r, sujeto, alta)
-        # Equipo: cada renglón.
+        # Equipo: cada activo real ligado a ese tipo; si aún no hay ninguno, el
+        # tipo mismo, para que el contrato no salga completo sin activos.
+        ligados = {}
+        for g in a.get(fc["activos"]) or []:
+            ligados.setdefault(str(g.get(fc["activo_equipo_id"]) or ""), []).append(g)
         for g in a.get(fc["equipos"]) or []:
             eq_id = str(g.get(fc["equipo_id"]) or "")
             excl = _ids(g.get(fc["equipo_requerimientos_excluidos"]))
-            sujeto = {"tipo": "Equipo", "empresa": empresa, "equipo": {"id": eq_id, "nombre": g.get(fc["equipo"]) or ""}}
-            for r in reqs(self._cum_reqs_recurso(eq_id, cache) + servicio_reqs, "Equipo", excl):
-                agregar(r, sujeto, ini)
+            sujetos = [(str(x.get(fc["activo_id"]) or ""), x.get(fc["activo"]) or "", _fecha(x.get(fc["activo_fecha_alta"])) or ini)
+                       for x in ligados.get(eq_id) or []] or [(eq_id, g.get(fc["equipo"]) or "", ini)]
+            for sid, nombre, alta in sujetos:
+                sujeto = {"tipo": "Equipo", "empresa": empresa, "equipo": {"id": sid, "nombre": nombre}}
+                for r in reqs(self._cum_reqs_recurso(eq_id, cache) + servicio_reqs, "Equipo", excl):
+                    agregar(r, sujeto, alta)
         return filas
 
     def _cum_filas_relacion(self, rel, cache, anio=None):
