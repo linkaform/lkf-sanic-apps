@@ -35,7 +35,7 @@ from datetime import date
 from dateutil.relativedelta import relativedelta
 
 from .contratistas_contratos import _fecha, _int, label, opt
-from .contratistas_cumplimiento import ESTADOS, ESTADOS_MANUALES, periodos
+from .contratistas_cumplimiento import ESTADOS, ESTADOS_MANUALES, NO_PENDIENTE, periodos
 
 PESTANAS_PERIODO = {"Mensual": "Mensuales", "Bimestral": "Bimestrales", "Trimestral": "Trimestrales",
                     "Cuatrimestral": "Cuatrimestrales", "Semestral": "Semestrales", "Anual": "Anuales"}
@@ -77,6 +77,10 @@ class CumplimientoDocumentalMixin:
             f"answers.{fcu['sujeto_tipo']}": opt("Empresa")}) if self.CUMPLIMIENTO_FORM else []
         # Lo de un contrato que terminó antes de `anio` ya no se exige.
         vigentes = self.cum_filas_vigentes(motor, anio)
+        if anio:  # ni lo de uno que empieza después
+            vigentes = [m for m in vigentes if not (
+                (m.get("answers") or {}).get(fcu["contrato_id"])
+                and str(m["answers"].get(fcu["periodo_inicio"]) or "") > f"{_int(anio)}-12-31")]
         exigidos = {str((m.get("answers") or {}).get(fcu["requerimiento_id"]) or "") for m in vigentes}
         vigentes = {id(m) for m in vigentes}
         manual = {}
@@ -449,6 +453,11 @@ class CumplimientoDocumentalMixin:
             "empresa_pct": _pct(empresa),
             "empleados_pct": porcentaje(emp_estados),
             "acuses_pct": _pct(acuses),
+            # Un solo %: aceptadas entre aplicables de los tres tramos, no su promedio.
+            "total_pct": porcentaje(["Cumplido" if e in CUMPLE else "Por subir" for e in empresa + acuses
+                                     if e not in (None, "No aplica", "Por subir")] + emp_estados),
+            "por_revisar": sum(1 for e in empresa + acuses if e == "Por revisar"),
+            "empleados_pendientes": sum(1 for e in emp_estados if e not in NO_PENDIENTE),
             "pendientes": pendientes[:lim],
             "total_pendientes": len(pendientes),
         }

@@ -724,7 +724,7 @@ class SyncContratosMixin:
     def upload_documento(self, documento):
         out = super().upload_documento(documento)
         self._sync_en_fondo((self.sync_documento, (str(out.get("id")),), {}))
-        self._ia_si_es_mi_contratista(out)
+        self._sync_seguro(self._ia_si_es_mi_contratista, out)
         return out
 
     def _ia_si_es_mi_contratista(self, doc):
@@ -736,6 +736,12 @@ class SyncContratosMixin:
         propia = str((self.ctr_empresa_propia() or {}).get("_id") or "")
         dueno = str((doc.get("dueno") or {}).get("empresa", {}).get("id") or "")
         if not propia or dueno == propia or propia not in {str(c.get("id")) for c in doc.get("compartido_con") or []}:
+            return
+        f = self.ctr_f["documentos_de_cumplimiento"]
+        a = (self._ctr_get(self.DOCUMENTOS_FORM, str(doc["id"])) or {}).get("answers") or {}
+        # Con revisor ya la leyó (y la dejó Pendiente): compartirlo con otro cliente no la repite.
+        if any(str(x.get(f["aprobacion_cliente_id"]) or "") == propia and x.get(f["aprobacion_revisor"])
+               for x in a.get(f["aprobaciones"]) or []):
             return
         # copy_context: el hilo necesita el JWT de la petición para guardar.
         ctx = contextvars.copy_context()
@@ -765,7 +771,7 @@ class SyncContratosMixin:
     def update_compartido_documento(self, documento_id, compartido_con):
         out = super().update_compartido_documento(documento_id, compartido_con)
         self._sync_en_fondo((self.sync_documento, (str(documento_id),), {}))
-        self._ia_si_es_mi_contratista(out)
+        self._sync_seguro(self._ia_si_es_mi_contratista, out)
         return out
 
     def delete_documento(self, documento_id):
