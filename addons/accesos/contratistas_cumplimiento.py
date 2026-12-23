@@ -636,10 +636,12 @@ class CumplimientoMixin:
         if empleado_id:
             match[f"answers.{f['sujeto_empleado_id']}"] = str(empleado_id)
         if anio:
-            # Los "unico" de un contrato que terminó antes de ese año ya no se piden.
+            # Los "unico" de un contrato que terminó antes de ese año, o que empieza
+            # después, no se piden en él.
             match["$or"] = [{f"answers.{f['periodo_clave']}": "unico",
                              "$or": [{f"answers.{f['contrato_id']}": {"$in": [None, ""]}},
-                                     {f"answers.{f['periodo_fin']}": {"$gte": f"{_int(anio)}-"}}]},
+                                     {f"answers.{f['periodo_fin']}": {"$gte": f"{_int(anio)}-"},
+                                      f"answers.{f['periodo_inicio']}": {"$lte": f"{_int(anio)}-12-31"}}]},
                             {f"answers.{f['periodo_inicio']}": {"$regex": f"^{_int(anio)}-"}}]
         rows = self._ctr_find(self.CUMPLIMIENTO_FORM, match,
                               sort=[(f"answers.{f['requerimiento']}", 1), (f"answers.{f['periodo_inicio']}", 1)])

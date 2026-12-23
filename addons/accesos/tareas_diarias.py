@@ -6,18 +6,18 @@ y aquí se corren todas, una tras otra. Para sumar una tarea se agrega su métod
 TAREAS_DIARIAS; el script y el cron no cambian. Cada método regresa un resumen
 corto para el log. Si una falla, las demás siguen.
 """
-import threading
 import time
 import traceback
 
+from .candado_procesos import CandadoProcesos
 from .contratistas_sync import _opt
 
 
 class TareasDiariasMixin:
 
-    # Un recálculo general de contratistas a la vez (por proceso): lo toman la tarea
+    # Un recálculo general de contratistas a la vez en todos los workers: lo toman la tarea
     # diaria y el recálculo manual (routes.post_recalcular_cumplimiento).
-    RECALCULO = threading.Lock()
+    RECALCULO = CandadoProcesos("recalculo_contratistas")
 
     # (nombre en el log, método).
     TAREAS_DIARIAS = (

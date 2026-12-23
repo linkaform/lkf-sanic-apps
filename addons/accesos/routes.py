@@ -4,7 +4,6 @@ import os
 import sys
 import asyncio
 import importlib.util
-import threading
 import pytz
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -49,6 +48,7 @@ print('>>> Servicio Accesos inicializado correctamente')
 # Instancia de Schedule para endpoints de programacion de tareas (cron/airflow),
 # usada por ejemplo para programar recorridos de rondines (migrado de config_recorridos.py).
 from lkf_addons.base.app import Schedule
+from lkf_addons.accesos.candado_procesos import CandadoProcesos
 schedule_service = Schedule(settings)
 
 # ============================================
@@ -2848,7 +2848,7 @@ async def post_set_estado_cumplimiento(request: Request):
     return json({"data": response}, status=200)
 
 
-_DIARIAS = threading.Lock()  # una corrida de tareas diarias a la vez (por proceso)
+_DIARIAS = CandadoProcesos("tareas_diarias")  # una corrida a la vez entre todos los workers
 _en_fondo = set()
 
 

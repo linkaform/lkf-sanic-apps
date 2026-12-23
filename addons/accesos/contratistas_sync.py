@@ -30,6 +30,7 @@ miniback de esa cuenta>"} manda la llamada por nombre de script en vez de
 script_id.
 """
 import base64
+import contextvars
 import hashlib
 import json
 import os
@@ -723,7 +724,23 @@ class SyncContratosMixin:
     def upload_documento(self, documento):
         out = super().upload_documento(documento)
         self._sync_en_fondo((self.sync_documento, (str(out.get("id")),), {}))
+        self._ia_si_es_mi_contratista(out)
         return out
+
+    def _ia_si_es_mi_contratista(self, doc):
+        """Un contratista que trabaja dentro de la cuenta del cliente subió o compartió
+        un documento con él: no llega por la sync, así que la revisión con IA se
+        lanza aquí. Con el umbral apagado, o sin compartirlo con la cuenta, nada."""
+        if not self.get_umbral_ia()["umbral"]:
+            return
+        propia = str((self.ctr_empresa_propia() or {}).get("_id") or "")
+        dueno = str((doc.get("dueno") or {}).get("empresa", {}).get("id") or "")
+        if not propia or dueno == propia or propia not in {str(c.get("id")) for c in doc.get("compartido_con") or []}:
+            return
+        # copy_context: el hilo necesita el JWT de la petición para guardar.
+        ctx = contextvars.copy_context()
+        threading.Thread(target=ctx.run, args=(self._sync_seguro, self.aprobar_documento_ia_y_avisar, str(doc["id"])),
+                         daemon=True).start()
 
     def aprobar_documento_ia_y_avisar(self, documento_id):
         # Lee sin la fila; guarda y avisa dentro de ella, como las demás syncs.
@@ -748,6 +765,7 @@ class SyncContratosMixin:
     def update_compartido_documento(self, documento_id, compartido_con):
         out = super().update_compartido_documento(documento_id, compartido_con)
         self._sync_en_fondo((self.sync_documento, (str(documento_id),), {}))
+        self._ia_si_es_mi_contratista(out)
         return out
 
     def delete_documento(self, documento_id):
