@@ -19,7 +19,6 @@ propia cuenta.
 """
 import contextvars
 import json
-import os
 import re
 import secrets
 import threading
@@ -35,6 +34,9 @@ from .contratistas_registro import EMAIL_RE, RFC_FISICA, RFC_MORAL
 from .contratistas_sync import ESTADOS_CONEXION, ROLES, label
 
 VIGENCIA_SOLICITUD = timedelta(days=60)
+# Quién recibe las solicitudes de cuenta. Fijo por ahora (Paco, 2026-12-23); una cuenta lo
+# puede cambiar con CONTRATISTAS_CORREO_SOPORTE en su configuración.
+CORREO_SOPORTE = "paco@info-sync.com"
 PENDIENTES = ("Invitada", "Solicitud pendiente")
 # La liga del correo solo apunta a Clave10 (o al front local).
 ORIGEN_RE = re.compile(r"^(https://([a-z0-9-]+\.)*clave10\.com|http://localhost(:\d+)?)$")
@@ -204,11 +206,8 @@ class InvitacionesMixin:
         if primera:  # corregir la solicitud no alarga la liga
             a[fx["token_vence"]] = (ahora + VIGENCIA_SOLICITUD).strftime(FECHA_HORA)
         self.sync_yo_remoto().upsert(self.CONEXIONES_FORM, str(rec["_id"]), a, "solicitar_cuenta")
-        # En producción sale del account_settings.py de la cuenta; en local, del ambiente.
-        soporte = self.settings.config.get("CONTRATISTAS_CORREO_SOPORTE") or os.environ.get("CONTRATISTAS_CORREO_SOPORTE")
-        if not soporte:
-            print(f"solicitar_cuenta {rec['_id']}: falta CONTRATISTAS_CORREO_SOPORTE, nadie recibió el aviso")
-        if primera and soporte:
+        soporte = self.settings.config.get("CONTRATISTAS_CORREO_SOPORTE") or CORREO_SOPORTE
+        if primera:
             try:
                 self._ntf_enviar_correo({"email": soporte, "nombre": "Soporte"}, "Solicitud de cuenta de Clave 10",
                                         f"{s['razon_social']} (RFC {s['rfc']}) pide una cuenta.\nContacto: {s['contacto']}, "
