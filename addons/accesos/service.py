@@ -19712,21 +19712,13 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Sync
     def save_inspecciones(self, record_id, data):
         f_bit = self.bitacora_transportista_fields
 
-        # Rama "remolque" muerta desde 2026-07-31 (sin UI que la dispare) — se deja
-        # intacta, sigue dependiendo de esta lista fija por no estar en uso real.
-        REMOLQUE_CAMPOS = [
-            'tanque_de_aire',
-            'ejes_de_transmision',
-            'quinta_rueda',
-            'chasis',
-            'puertas_externa',
-            'piso_externo_trailer_contenedor_caja',
-            'paredes_externa',
-            'pared_frontal_externa',
-            'techo_externo',
-            'unidad_de_refrigeracion',
-            'escape_mofles',
-        ]
+        # Forma default de cada sección y sus campos. La de remolque solo la manda
+        # el front si la ubicación la tiene configurada (2612-1927).
+        FORMAS_DEFAULT = {
+            'tractor':    (self.INSPECCION_ENTRADA_CTPAT_TRACTOR,    self.inspeccion_entrada_tractor_fields),
+            'contenedor': (self.INSPECCION_ENTRADA_CTPAT_CONTENEDOR, self.inspeccion_entrada_ctpat_contenedor_fields),
+            'remolque':   (self.INSPECCION_ENTRADA_CTPAT_REMOLQUE,   self.inspeccion_entrada_ctpat_remolque_fields),
+        }
 
         # field_id "universales" de las 3 medidas de contenedor — mismos que asume
         # el frontend (CONTENEDOR_MEDIDA_FIELD_IDS en useInspeccionPuntosTransportista.ts),
@@ -19738,29 +19730,29 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Sync
         }
 
         inspecciones_creadas = []
-        self._validar_formas_inspeccion(record_id, data, ('tractor', 'contenedor'))
+        self._validar_formas_inspeccion(record_id, data, tuple(FORMAS_DEFAULT))
 
         for inspeccion in data:
             tipo   = inspeccion.get('tipo', '')
             unidad = inspeccion.get('unidad')
             tipo_label = f'{tipo}_{unidad}' if unidad else tipo
             tipo_base = tipo.replace('salida_', '')
-            es_default = False
+            if tipo_base not in FORMAS_DEFAULT:
+                continue
+            form_default, f_ins = FORMAS_DEFAULT[tipo_base]
+            form_id = inspeccion.get('form_id') or form_default
+            # El frontend manda form_id como string y la default es int.
+            es_default = str(form_id) == str(form_default)
+            answers = {}
 
-            if tipo_base == 'tractor':
-                # Guardado siempre por field_id — funciona igual para la forma
-                # default de cuenta 10 o cualquier forma custom resuelta por
-                # ubicación, porque el frontend ya detecta cada punto y su
-                # comentario/evidencia propios por adyacencia (ver extractPuntos
-                # en useInspeccionPuntosTransportista.ts), no por posición fija.
-                puntos = inspeccion.get('puntos', [])
+            puntos = inspeccion.get('puntos') or []
+            if puntos:
+                # Patrón A (tractor, BASC, custom): radio + comentario + evidencia
+                # propios por punto. Se guarda por field_id porque el frontend ya
+                # detecta cada campo por adyacencia (ver extractPuntos en
+                # useInspeccionPuntosTransportista.ts), no por posición fija.
                 if not any(p.get('resultado') for p in puntos):
                     continue
-                form_id = inspeccion.get('form_id') or self.INSPECCION_ENTRADA_CTPAT_TRACTOR
-                # El frontend manda form_id como string; self.INSPECCION_ENTRADA_CTPAT_TRACTOR
-                # es int — comparar como string para no fallar por tipo.
-                es_default = str(form_id) == str(self.INSPECCION_ENTRADA_CTPAT_TRACTOR)
-                answers = {}
                 for punto in puntos:
                     resultado = (punto.get('resultado') or '').lower()
                     if punto.get('field_id') and resultado:
@@ -19769,105 +19761,44 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Sync
                         answers[punto['comentario_field_id']] = punto['comentario']
                     if punto.get('evidencia_field_id') and punto.get('fotos'):
                         answers[punto['evidencia_field_id']] = punto['fotos']
-
-            elif tipo_base == 'remolque':
-                puntos = inspeccion.get('puntos', [])
-                if not any(p.get('resultado') for p in puntos):
-                    continue
-                form_id = self.INSPECCION_ENTRADA_CTPAT_REMOLQUE
-                f_ins   = self.inspeccion_entrada_ctpat_remolque_fields
-                answers = {}
-                medidas = inspeccion.get('medidas', {}) or {}
-                if medidas.get('longitud'):
-                    answers[f_ins['longitud_interior']] = medidas['longitud']
-                if medidas.get('ancho'):
-                    answers[f_ins['ancho_interior']] = medidas['ancho']
-                if medidas.get('altura'):
-                    answers[f_ins['altura_interior']] = medidas['altura']
-                for punto in puntos:
-                    num = punto.get('numero', 0) - 1
-                    if 0 <= num < len(REMOLQUE_CAMPOS):
-                        campo = REMOLQUE_CAMPOS[num]
-                        resultado = (punto.get('resultado') or '').lower()
-                        if resultado:
-                            answers[f_ins[campo]] = resultado
-                        if punto.get('comentario'):
-                            answers[f_ins[f'{campo}_comentarios']] = punto['comentario']
-                        if punto.get('fotos'):
-                            answers[f_ins[f'{campo}_evidencia']] = punto['fotos']
-
-            elif tipo_base == 'contenedor':
-                puntos = inspeccion.get('puntos') or []
-                if puntos:
-                    # Forma custom tipo Patrón A (ej. BASC): mismo tratamiento
-                    # que tractor — radio + comentario + evidencia propios por
-                    # punto, detectados por adyacencia en el frontend.
-                    if not any(p.get('resultado') for p in puntos):
-                        continue
-                    form_id = inspeccion.get('form_id') or self.INSPECCION_ENTRADA_CTPAT_CONTENEDOR
-                    es_default = str(form_id) == str(self.INSPECCION_ENTRADA_CTPAT_CONTENEDOR)
-                    answers = {}
-                    for punto in puntos:
-                        resultado = (punto.get('resultado') or '').lower()
-                        if punto.get('field_id') and resultado:
-                            answers[punto['field_id']] = resultado
-                        if punto.get('comentario_field_id') and punto.get('comentario'):
-                            answers[punto['comentario_field_id']] = punto['comentario']
-                        if punto.get('evidencia_field_id') and punto.get('fotos'):
-                            answers[punto['evidencia_field_id']] = punto['fotos']
-                else:
-                    # Forma CTPAT default (Patrón B): filas + medidas
-                    # universales, sin la lista fija de labels de antes.
-                    filas   = inspeccion.get('filas', [])
-                    medidas = inspeccion.get('medidas', {}) or {}
-                    has_data = (
-                        any(fila.get('valores') for fila in filas)
-                        or any(medidas.get(k) for k in ['longitud', 'ancho', 'altura'])
-                    )
-                    if not has_data:
-                        continue
-                    form_id = inspeccion.get('form_id') or self.INSPECCION_ENTRADA_CTPAT_CONTENEDOR
-                    es_default = str(form_id) == str(self.INSPECCION_ENTRADA_CTPAT_CONTENEDOR)
-                    answers = {}
-                    for medida_key, field_id in CONTENEDOR_MEDIDA_FIELD_IDS_UNIVERSAL.items():
-                        if medidas.get(medida_key):
-                            answers[field_id] = medidas[medida_key]
-                    for fila in filas:
-                        field_id = fila.get('field_id')
-                        valores  = fila.get('valores') or []
-                        if field_id and valores:
-                            answers[field_id] = [v.lower() for v in valores]
             else:
-                continue
+                # Patrón B (contenedor CTPAT default): filas + medidas universales.
+                filas   = inspeccion.get('filas', [])
+                medidas = inspeccion.get('medidas', {}) or {}
+                has_data = (
+                    any(fila.get('valores') for fila in filas)
+                    or any(medidas.get(k) for k in ['longitud', 'ancho', 'altura'])
+                )
+                if not has_data:
+                    continue
+                for medida_key, field_id in CONTENEDOR_MEDIDA_FIELD_IDS_UNIVERSAL.items():
+                    if medidas.get(medida_key):
+                        answers[field_id] = medidas[medida_key]
+                for fila in filas:
+                    field_id = fila.get('field_id')
+                    valores  = fila.get('valores') or []
+                    if field_id and valores:
+                        answers[field_id] = [v.lower() for v in valores]
 
-            # Comentario/evidencia generales de toda la inspección — remolque
-            # (rama muerta) conserva su propio manejo arriba y no entra aquí.
-            if tipo_base in ('tractor', 'contenedor'):
-                comentario_general_field_id = inspeccion.get('comentario_general_field_id')
-                if comentario_general_field_id and inspeccion.get('comentario_general'):
-                    answers[comentario_general_field_id] = inspeccion['comentario_general']
+            # Comentario/evidencia generales de toda la inspección.
+            comentario_general_field_id = inspeccion.get('comentario_general_field_id')
+            if comentario_general_field_id and inspeccion.get('comentario_general'):
+                answers[comentario_general_field_id] = inspeccion['comentario_general']
 
-                evidencias = inspeccion.get('evidencias') or []
-                if evidencias:
-                    if es_default:
-                        f_ins = (
-                            self.inspeccion_entrada_tractor_fields if tipo_base == 'tractor'
-                            else self.inspeccion_entrada_ctpat_contenedor_fields
-                        )
-                        answers[f_ins['fotos_y_documentos']] = [
-                            {
-                                f_ins['tipo_de_documento']: ev.get('tipo', ''),
-                                f_ins['documento']:         [{'file_name': ev['file_name'], 'file_url': ev['file_url']}],
-                            }
-                            for ev in evidencias
-                        ]
-                    else:
-                        evidencia_general_field_id = inspeccion.get('evidencia_general_field_id')
-                        if evidencia_general_field_id:
-                            answers[evidencia_general_field_id] = [
-                                {'file_name': ev['file_name'], 'file_url': ev['file_url']}
-                                for ev in evidencias
-                            ]
+            evidencias = inspeccion.get('evidencias') or []
+            if evidencias and es_default:
+                answers[f_ins['fotos_y_documentos']] = [
+                    {
+                        f_ins['tipo_de_documento']: ev.get('tipo', ''),
+                        f_ins['documento']:         [{'file_name': ev['file_name'], 'file_url': ev['file_url']}],
+                    }
+                    for ev in evidencias
+                ]
+            elif evidencias and inspeccion.get('evidencia_general_field_id'):
+                answers[inspeccion['evidencia_general_field_id']] = [
+                    {'file_name': ev['file_name'], 'file_url': ev['file_url']}
+                    for ev in evidencias
+                ]
 
             metadata = self.lkf_api.get_metadata(form_id=form_id)
             inspeccion_id = self.object_id()
@@ -20247,6 +20178,10 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Sync
         subtipo especificado es el catch-all — aplica a cualquier subtipo que no
         tenga su propia fila.
 
+        `remolque` no tiene default: la llave solo se regresa si la ubicación tiene
+        una fila de remolque con forma. Sin ella no se inspecciona el remolque y la
+        respuesta es la de siempre (2612-1927).
+
         La norma es una etiqueta de la fila: la forma la decide la columna Forma,
         no la norma. Por eso se regresa la norma de cada forma resuelta
         (`norma_por_tipo`) y un resumen de las que de verdad aplican
@@ -20330,11 +20265,12 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Sync
             subtipo = (fila.get(f['subtipo']) or '').strip()
             catalogo = fila.get(self.CATALOGO_FORMAS_CAT_OBJ_ID) or {}
             forma_id = catalogo.get(FORMA_ID_DE_LA_FORMA_FIELD)
-            if tipo not in resueltas:
+            if tipo not in defaults and tipo != 'remolque':
                 continue
             nombre_fila = f'{tipo} {subtipo.replace("_", " ")}'.strip()
             if not forma_id:
-                avisos.append(f'La fila de {nombre_fila} de {fila_ubicacion} no tiene forma; se usa la default.')
+                avisos.append(f'La fila de {nombre_fila} de {fila_ubicacion} no tiene forma; '
+                              + ('se usa la default.' if tipo in defaults else 'no se inspecciona.'))
                 continue
             clave = (tipo, subtipo if tipo == 'contenedor' else '')
             if clave in filas_vistas:
@@ -20351,9 +20287,10 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Sync
                 resueltas[tipo] = str(forma_id)
                 norma_por_tipo[tipo] = norma_fila or 'ctpat'
 
-        # Normas de las formas que de verdad se usan: tractor, sello y el
-        # contenedor de cada subtipo (su fila propia o, si no tiene, el catch-all).
-        normas_efectivas = {norma_por_tipo['tractor'], norma_por_tipo['sello']}
+        # Normas de las formas que de verdad se usan: tractor, sello, remolque (si
+        # está configurado) y el contenedor de cada subtipo (su fila propia o, si no
+        # tiene, el catch-all).
+        normas_efectivas = {norma for tipo, norma in norma_por_tipo.items() if tipo != 'contenedor'}
         for subtipo in ('caja_seca', 'refrigerado'):
             normas_efectivas.add(norma_por_subtipo.get(subtipo, norma_por_tipo['contenedor']))
 
@@ -20398,6 +20335,7 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Sync
             'tractor':    {formas['tractor']},
             'contenedor': {formas['contenedor'], *formas['contenedor_por_subtipo'].values()},
             'sello':      {formas['sello']},
+            'remolque':   {formas.get('remolque')},
         }
 
     def _validar_formas_inspeccion(self, record_id, data, tipos):
