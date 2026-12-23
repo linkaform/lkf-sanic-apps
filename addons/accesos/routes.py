@@ -3369,6 +3369,23 @@ async def post_get_umbral_ia(request: Request):
     return json({"data": response}, status=200)
 
 
+@accesos_bp.post("/configuracion/save_revision_ia")
+async def post_save_revision_ia(request: Request):
+    p = _ocr_payload(request)
+    response = await asyncio.to_thread(
+        service.save_revision_ia, p.get("requerimiento_id"), p.get("criterios"), p.get("prompt_ia"))
+    return json({"data": response}, status=200)
+
+
+@accesos_bp.post("/configuracion/probar_revision_ia")
+async def post_probar_revision_ia(request: Request):
+    p = _ocr_payload(request)
+    response = await asyncio.to_thread(
+        service.probar_revision_ia, p.get("archivo"), p.get("criterios"), p.get("prompt_ia"),
+        p.get("requerimiento_id"), p.get("nombre"), p.get("ambito"))
+    return json({"data": response}, status=200)
+
+
 @accesos_bp.post("/configuracion/set_umbral_ia")
 async def post_set_umbral_ia(request: Request):
     response = await asyncio.to_thread(service.set_umbral_ia, _ocr_payload(request).get("umbral"))

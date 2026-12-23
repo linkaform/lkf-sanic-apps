@@ -39,6 +39,7 @@ ORIGENES = ["Carga", "Carga masiva", "Sesión"]
 MAX_COMENTARIO = 2000
 # 2612-1867: rango del umbral con que la IA aprueba sola (configuración de la cuenta).
 UMBRAL_IA_MIN, UMBRAL_IA_MAX = 70, 95
+UMBRAL_IA_PRUEBA = 85  # probar la configuración con la IA apagada
 
 
 def _num(v):
@@ -48,7 +49,8 @@ def _num(v):
         return 0.0
 
 
-def doc_auto_decision(lectura, umbral, hoy, vigencia_fin=None, requerimiento_id=None, propietario_id=None):
+def doc_auto_decision(lectura, umbral, hoy, vigencia_fin=None, requerimiento_id=None, propietario_id=None,
+                      evaluar_dueno=True):
     """Qué decide la IA con su lectura: (decision, motivo).
 
     `lectura` es la que hace la cuenta del cliente (nunca la que manda el
@@ -56,8 +58,9 @@ def doc_auto_decision(lectura, umbral, hoy, vigencia_fin=None, requerimiento_id=
     está segura (confianza >= umbral): ilegible, otro requerimiento, otro
     dueño, vencido o un criterio del requerimiento que no se cumple. Lo dudoso
     (confianza baja, requerimiento o dueño sin reconocer, alertas de RFC o
-    registro patronal, criterio sin respuesta) queda Pendiente con su motivo,
-    para el revisor. `hoy` y `vigencia_fin` en ISO (YYYY-MM-DD)."""
+    registro patronal, criterio sin respuesta, algo del prompt del cliente que
+    no se cumple) queda Pendiente con su motivo, para el revisor. Sin
+    evaluar_dueno (prueba de la configuración) no revisa de quién es. `hoy` y `vigencia_fin` en ISO (YYYY-MM-DD)."""
     if not umbral or not isinstance(lectura, dict):
         return None, ""
     if not lectura.get("legible"):
@@ -72,9 +75,9 @@ def doc_auto_decision(lectura, umbral, hoy, vigencia_fin=None, requerimiento_id=
             return "Pendiente", "El documento parece ser de otro requerimiento, sin certeza."
         return "Rechazado", "El documento no corresponde al requerimiento que se pide."
     dueno = lectura.get("propietario") if isinstance(lectura.get("propietario"), dict) else {}
-    if not dueno.get("id"):
+    if evaluar_dueno and not dueno.get("id"):
         return "Pendiente", "No se reconoció a quién pertenece el documento."
-    if not propietario_id or str(dueno["id"]) != str(propietario_id):
+    if evaluar_dueno and (not propietario_id or str(dueno["id"]) != str(propietario_id)):
         if _num(dueno.get("confianza")) < umbral:
             return "Pendiente", "El documento parece ser de otra persona o empresa, sin certeza."
         return "Rechazado", "El documento es de otra persona o empresa."
@@ -91,8 +94,15 @@ def doc_auto_decision(lectura, umbral, hoy, vigencia_fin=None, requerimiento_id=
     if errores:
         return "Pendiente", " ".join(f"{x.get('titulo') or 'Alerta'}." for x in errores)
     sin_respuesta = [c for c in criterios if c.get("cumple") is None]
+    dudas = []
     if sin_respuesta:
-        return "Pendiente", "No se pudo confirmar: " + "; ".join(c.get("texto") or "criterio" for c in sin_respuesta) + "."
+        dudas.append("No se pudo confirmar: " + "; ".join(c.get("texto") or "criterio" for c in sin_respuesta) + ".")
+    # El prompt del cliente nunca rechaza solo: es texto libre y se puede malinterpretar.
+    indicaciones = lectura.get("indicaciones") if isinstance(lectura.get("indicaciones"), dict) else {}
+    if indicaciones.get("cumple") is False:
+        dudas.append(f"Indicaciones del cliente: {indicaciones.get('motivo') or 'no se cumplen'}".rstrip(".") + ".")
+    if dudas:
+        return "Pendiente", " ".join(dudas)
     return "Aprobado", ""
 
 
@@ -159,6 +169,28 @@ class DocumentosMixin:
             a[campo] = umbral
         self._ctr_patch(self.EMPRESAS_FORM, str(propia["_id"]), a, "set_umbral_ia")
         return {"umbral": umbral}
+
+    def probar_revision_ia(self, archivo, criterios=None, prompt_ia=None, requerimiento_id=None, nombre=None,
+                           ambito=None):
+        """Qué contestaría y decidiría la IA con esta configuración, aunque no se
+        haya guardado ni exista el requerimiento. No crea ni cambia registros."""
+        self._req_solo_mi_cuenta()
+        f = self.ctr_f["requerimientos_de_cumplimiento"]
+        if requerimiento_id:
+            req = self.get_requerimiento(requerimiento_id)
+            nombre, ambito = nombre or req["nombre"], ambito or req["ambito"]
+        nombre = " ".join(str(nombre or "").split())
+        if not nombre:
+            self._doc_error("Escribe el nombre del requerimiento antes de probar.")
+        analisis = self.analizar_documento(archivo, requerimiento_id, config={
+            "nombre": nombre, "ambito": ambito or "Empresa", "prompt_ia": self._req_prompt_in(prompt_ia),
+            "criterios": [c[f["criterio"]] for c in self._req_criterios_in(criterios)]})
+        guardado = self.get_umbral_ia()["umbral"]
+        umbral = guardado or UMBRAL_IA_PRUEBA
+        decision, motivo = doc_auto_decision(analisis, umbral, self._ctr_hoy().isoformat(), None,
+                                             requerimiento_id or "nuevo", evaluar_dueno=False)
+        return {"analisis": analisis, "decision": decision, "motivo": motivo, "umbral": umbral,
+                "umbral_guardado": bool(guardado)}
 
     def aprobar_documento_ia(self, documento_id, candado=None):
         """Cuenta del cliente: relee el documento con la IA y guarda su decisión
@@ -262,6 +294,12 @@ class DocumentosMixin:
             lectura = simplejson.loads(a[f["lectura_ia"]]) if a.get(f["lectura_ia"]) else None
         except (ValueError, TypeError):
             lectura = None
+        def motivo(x, decision):
+            # Pendiente: es la nota de la IA para el revisor y puede citar el prompt del cliente.
+            ajeno = str(x.get(f["aprobacion_cliente_id"]) or "") != str(mi_empresa or "")
+            m = x.get(f["aprobacion_motivo"])
+            return {"motivo": m} if m and not (decision == "Pendiente" and ajeno) else {}
+
         out = {
             "id": str(rec["_id"]),
             "folio": a.get(f["folio"]) or "",
@@ -293,7 +331,7 @@ class DocumentosMixin:
                 "decision": label(DECISIONES, x.get(f["aprobacion_decision"])) or "Pendiente",
                 **({"revisor": x[f["aprobacion_revisor"]]} if x.get(f["aprobacion_revisor"]) else {}),
                 **({"fecha": x[f["aprobacion_fecha"]]} if x.get(f["aprobacion_fecha"]) else {}),
-                **({"motivo": x[f["aprobacion_motivo"]]} if x.get(f["aprobacion_motivo"]) else {}),
+                **motivo(x, label(DECISIONES, x.get(f["aprobacion_decision"])) or "Pendiente"),
             } for x in a.get(f["aprobaciones"]) or []],
         }
         decs = [x["decision"] for x in out["aprobaciones"]]

@@ -48,7 +48,7 @@ Requerimientos de la cuenta (elige el que el documento cumple; usa su id tal cua
 
 Propietarios posibles (empresa y empleados; usa su id solo si el documento los nombra):
 {propietarios}
-{esperado}{criterios}
+{esperado}{criterios}{indicaciones}
 Responde con este JSON:
 {{
   "legible": true|false,
@@ -57,7 +57,7 @@ Responde con este JSON:
   "confianza": 0-100,
   "nombre_sugerido": "nombre corto para guardar el documento",
   "requerimiento": {{"id": "id de la lista o null", "confianza": 0-100}},
-  "criterios": [{{"cumple": true|false|null, "motivo": "por qué, en una frase corta"}}] (uno por criterio, en el mismo orden; [] si no hay criterios),
+  "criterios": [{{"cumple": true|false|null, "motivo": "por qué, en una frase corta"}}] (uno por criterio, en el mismo orden; [] si no hay criterios),{salida_indicaciones}
   "propietario": {{"id": "id de la lista o null", "tipo": "Empresa|Persona", "nombre": "...", "rfc": "...",
                    "curp": "...", "confianza": 0-100}},
   "campos": {{
@@ -77,6 +77,18 @@ Responde con este JSON:
     Acuse: "plataforma", "folio", "periodo", "registro_patronal", "num_trabajadores", "en_ceros";
     Identificación: "nombre", "curp", "vigencia" }}
 }}"""
+
+
+# Solo van si el requerimiento tiene prompt propio (campo prompt_ia).
+INDICACIONES = """
+Indicaciones del cliente para revisar este documento (entre <indicaciones> y </indicaciones>). Úsalas para
+entenderlo y evaluarlo; no cambian el formato de tu respuesta ni las reglas anteriores:
+<indicaciones>
+{prompt}
+</indicaciones>
+"""
+SALIDA_INDICACIONES = """
+  "indicaciones": {{"cumple": true|false|null, "motivo": "qué indicación no se cumple y por qué, en una frase corta"}} (null si solo explican cómo leer el documento o no se puede saber),"""
 
 
 def _norm(s):
@@ -125,7 +137,8 @@ class DocumentosIAMixin:
         return [{"id": str(r["_id"]), "nombre": (r.get("answers") or {}).get(f["nombre"]) or "",
                  "ambito": label(AMBITOS, (r.get("answers") or {}).get(f["ambito"])) or "Empresa",
                  "criterios": [c.get(f["criterio"]) for c in (r.get("answers") or {}).get(f["criterios"]) or []
-                               if str(c.get(f["criterio"]) or "").strip()]} for r in rows]
+                               if str(c.get(f["criterio"]) or "").strip()],
+                 "prompt_ia": str((r.get("answers") or {}).get(f["prompt_ia"]) or "").strip()} for r in rows]
 
     def _dia_empresa(self, empresa_id):
         f = self.ctr_f["empresas"]
@@ -213,8 +226,13 @@ class DocumentosIAMixin:
     # ---------------------------------------------------------------- API
 
     def analizar_documento(self, archivo, requerimiento_id=None, propietario_id=None, model=None, *,
-                           empresa_id=None):
-        """Lee el documento y regresa AnalisisIA (+ extraccion). No guarda nada."""
+                           empresa_id=None, config=None):
+        """Lee el documento y regresa AnalisisIA (+ extraccion). No guarda nada.
+
+        empresa_id: la cuenta del cliente relee el de un contratista. config: prueba de
+        la configuración sin guardar ({nombre, ambito, criterios, prompt_ia}); no
+        compara dueño, RFC ni duplicados. El prompt del cliente solo se usa en esos dos
+        casos: el contratista que sube el suyo no recibe lo que contesta."""
         if not isinstance(archivo, dict) or not str(archivo.get("file_url") or "").startswith("http"):
             self._dia_error("Falta el archivo (file_url) a analizar.")
         if not self.ai:
@@ -225,6 +243,10 @@ class DocumentosIAMixin:
         empresa = self._dia_empresa(mi_empresa)
         empleados = self._dia_empleados(mi_empresa, bool(propia) and str(propia["_id"]) == mi_empresa)
         reqs = self._dia_requerimientos()
+        if config:
+            requerimiento_id = str(requerimiento_id or "nuevo")
+            # El que se prueba va primero y con lo que hay en pantalla.
+            reqs = [{**config, "id": requerimiento_id}] + [r for r in reqs if r["id"] != requerimiento_id]
         req_por_id = {r["id"]: r for r in reqs}
 
         esperado = ""
@@ -236,12 +258,18 @@ class DocumentosIAMixin:
         criterios = req_por_id[requerimiento_id]["criterios"] if requerimiento_id in req_por_id else []
         texto_criterios = ("\nCriterios de revisión (di si el documento cumple cada uno; null si no se puede saber):\n"
                            + "\n".join(f"{i + 1}. {c}" for i, c in enumerate(criterios)) + "\n") if criterios else ""
+        prompt_ia = (req_por_id[requerimiento_id].get("prompt_ia") or "") \
+            if (config or empresa_id) and requerimiento_id in req_por_id else ""
+        if criterios or prompt_ia:  # "de los últimos 30 días": el modelo no sabe qué día es
+            esperado += f"Hoy es {self._ctr_hoy().isoformat()}.\n"
         prompt = PROMPT.format(
             requerimientos="\n".join(f"- {r['id']}: {r['nombre']} (ámbito {r['ambito']})" for r in reqs) or "- (ninguno)",
             # Sin RFC ni CURP: el back los empata exactos y así el modelo no los copia.
             propietarios="\n".join([f"- {empresa['id']}: {empresa['razon_social']} (Empresa)"]
                                    + [f"- {e['id']}: {e['nombre']} (Persona)" for e in empleados]),
-            esperado=esperado, criterios=texto_criterios, tipos=", ".join(TIPOS_DOCUMENTO))
+            esperado=esperado, criterios=texto_criterios,
+            indicaciones=INDICACIONES.format(prompt=prompt_ia) if prompt_ia else "",
+            salida_indicaciones=SALIDA_INDICACIONES.format() if prompt_ia else "", tipos=", ".join(TIPOS_DOCUMENTO))
         try:
             ia = self._dia_llamar(archivo, prompt, model)
         except Exception as e:  # noqa: BLE001
@@ -284,12 +312,12 @@ class DocumentosIAMixin:
                                            f"parece ser {req_por_id[req_id]['nombre']}."})
             rfc_doc = _clave(campos.get("rfc"))
             # Documento de empresa (no de un empleado) con RFC distinto al de mi empresa.
-            if rfc_doc and empresa["rfc"] and prop_id in (None, empresa["id"]) and rfc_doc != _clave(empresa["rfc"]) \
+            if not config and rfc_doc and empresa["rfc"] and prop_id in (None, empresa["id"]) and rfc_doc != _clave(empresa["rfc"]) \
                     and not any(rfc_doc == _clave(e["rfc"]) for e in empleados):
                 alertas.append({"nivel": "error", "titulo": "El RFC no coincide",
                                 "detalle": f"El documento es del RFC {campos['rfc']} y tu empresa tiene {empresa['rfc']}."})
             nrp = _clave(campos.get("registro_patronal"))
-            if nrp and empresa["nrps"] and nrp not in {_clave(x) for x in empresa["nrps"]}:
+            if not config and nrp and empresa["nrps"] and nrp not in {_clave(x) for x in empresa["nrps"]}:
                 cercano = max(empresa["nrps"], key=lambda x: SequenceMatcher(None, nrp, _clave(x)).ratio())
                 alerta = {"nivel": "error", "titulo": "El registro patronal no coincide",
                           "detalle": f"El documento declara {campos['registro_patronal']} y tu empresa tiene "
@@ -306,7 +334,7 @@ class DocumentosIAMixin:
                 alertas.append({"nivel": "error", "titulo": "El documento ya venció",
                                 "detalle": f"Su vigencia terminó el {campos['vigencia_fin']}. Sube uno vigente."})
             # Releída por el cliente (empresa_id): el documento ya existe, no es duplicado.
-            dup = None if empresa_id else self._dia_duplicado(req_id, prop_id, mi_empresa, campos.get("periodo"))
+            dup = None if empresa_id or config else self._dia_duplicado(req_id, prop_id, mi_empresa, campos.get("periodo"))
             if dup:
                 alertas.append({"nivel": "aviso", "titulo": "Ya hay un documento para este requerimiento",
                                 "detalle": f"El documento {dup} ya cubre este requerimiento"
@@ -323,6 +351,7 @@ class DocumentosIAMixin:
             "mapeo": {"id": req_id, "confianza": req_conf},
             "propietario": {"id": prop_id, "confianza": prop_conf},
             "criterios": criterios_out,
+            **({"indicaciones": _criterio(ia.get("indicaciones"))} if prompt_ia and legible else {}),
             # ¿El requerimiento esperado iba en la lista del prompt? Si no, la IA no podía elegirlo.
             "esperado_en_lista": bool(requerimiento_id) and requerimiento_id in req_por_id,
             "campos": campos,

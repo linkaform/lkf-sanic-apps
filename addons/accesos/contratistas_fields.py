@@ -146,6 +146,7 @@ CONTRATISTAS_FIELDS = {
         'inspeccion': '9c4f8863c2025bcbbccd8555',
         'estatus': 'f51edfd508add77cb08c944c',
         'codigo': '34ed4b19bacc09b5e3a8de09',
+        'prompt_ia': '554485b3a3e3652b10f9b67f',
     },
     'contratos_de_servicio': {
         'folio': 'c5d4a40a0f74201ba0ed4b55',
