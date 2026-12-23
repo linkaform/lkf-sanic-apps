@@ -12732,6 +12732,24 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Invi
         value = value if isinstance(value, list) else [value]
         return [v['file_url'] for v in value if isinstance(v, dict) and v.get('file_url')]
 
+    def _rf_archivos(self, value):
+        value = value if isinstance(value, list) else [value]
+        return [{'nombre': v.get('file_name') or '', 'url': v['file_url']}
+                for v in value if isinstance(v, dict) and v.get('file_url')]
+
+    def _rf_seguimientos(self, answers):
+        """Avances capturados en el grupo Seguimiento, en el orden en que se guardaron. La forma
+        no guarda quién registró cada uno, solo las personas involucradas (texto libre)."""
+        ff = self.fallas_fields
+        filas = [{
+            'fecha': self._rc_fecha(s.get(ff['falla_fecha_seguimiento'])),
+            'accion': s.get(ff['falla_accion_realizada']) or '',
+            'involucrados': s.get(ff['falla_personas_involucradas']) or '',
+            'evidencia': self._rf_fotos(s.get(ff['falla_evidencia_solucion'])),
+            'documentos': self._rf_archivos(s.get(ff['falla_documento_solucion'])),
+        } for s in answers.get(ff['falla_grupo_seguimiento']) or [] if isinstance(s, dict)]
+        return [f for f in filas if any(f.values())]
+
     def _rf_fila(self, rec):
         ff = self.fallas_fields
         a = rec.get('answers') or {}
@@ -12758,6 +12776,8 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Invi
             'responsable_departamento': self._rc_uno(responsable.get(ff['falla_responsable_solucionar_documento'])) or '',
             'comentarios': a.get(ff['falla_comentarios']) or '',
             'evidencia': self._rf_fotos(a.get(ff['falla_evidencia'])),
+            'documentos': self._rf_archivos(a.get(ff['falla_documento'])),
+            'seguimientos': self._rf_seguimientos(a),
         }
 
     def get_reporte_fallas(self, locations=None, date_from=None, date_to=None):
