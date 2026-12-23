@@ -10835,6 +10835,15 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
         """ Los INCIDENCIA_CAMPOS_CONSERVAR que la incidencia ya tenía y no vienen en nuevos. """
         return {k: antes[k] for k in self.INCIDENCIA_CAMPOS_CONSERVAR if k not in nuevos and antes.get(k)}
 
+    def _incidencia_answers_desconocidas(self, guardadas):
+        """
+        Las answers guardadas en campos que el back no maneja (se capturan en LinkaForm o los
+        agregó la cuenta a su forma): el patch reemplaza el registro completo y se perderían.
+        Solo campos sueltos: los grupos repetitivos se rearman con los subcampos conocidos.
+        """
+        conocidas = set(self.incidence_fields.values())
+        return {k: v for k, v in (guardadas or {}).items() if k not in conocidas}
+
     def _puede_editar_incidencia_match(self):
         """ Expresión de $project: True si el usuario es admin o creó la incidencia. """
         if self.get_visible_user_ids(admin_ve_todo=True) is None:
@@ -15554,6 +15563,9 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
         folio: Folio de la incidencia a actualizar.
         incidencia_grupo_seguimiento: Lista de diccionarios con los datos del seguimiento.
         """
+        # El folio llega del cliente: un dict sería un operador de Mongo.
+        if not isinstance(folio, str) or not folio.strip():
+            return {'status_code': 400, 'type': 'error', 'msg': 'Folio inválido.', 'data': {}}
         if not incidencia_grupo_seguimiento:
             return {'status_code': 400, 'type': 'error', 'msg': 'Falta el seguimiento.', 'data': {}}
         incidence_selected = self.get_list_incidences([location] if location else [], area, folio=folio)
@@ -15761,7 +15773,9 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
         # print(err)
         if answers or folio:
             metadata = self.lkf_api.get_metadata(form_id=self.BITACORA_INCIDENCIAS)
-            metadata.update(self.get_record_by_folio(folio, self.BITACORA_INCIDENCIAS, select_columns={'_id':1}, limit=1))
+            # Por _id y no por folio: es la incidencia que ya pasó el permiso.
+            metadata.update(self.get_record_by_id(qr_code, select_columns=['_id', 'answers']))
+            answers = {**self._incidencia_answers_desconocidas(metadata.get('answers')), **answers}
 
             metadata.update({
                     'properties': {
@@ -15776,7 +15790,6 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
                     'answers': answers,
                     '_id': qr_code
                 })
-            print(simplejson.dumps(metadata, indent=3))
             res= self.net.patch_forms_answers(metadata)
             if isinstance(res, dict) and res.get('status_code') in (200, 201, 202):
                 # incidence_selected es la versión de antes (ya formateada).
@@ -15885,6 +15898,9 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
             rechaza el cambio, o con conservar_datos (sync de la app) se guardan
             como ya estaban y solo pasa lo demás.
         '''
+        # El folio llega del cliente: un dict sería un operador de Mongo.
+        if not isinstance(folio, str) or not folio.strip():
+            return {'status_code': 400, 'type': 'error', 'msg': 'Folio inválido.', 'data': {}}
         # Versión de antes, para el historial de cambios y el permiso.
         antes = self._incidencia_formateada(folio=folio)
         if not antes:
@@ -16062,7 +16078,9 @@ class Accesos(AccesoContratistasMixin, ConexionesMixin, SyncContratosMixin, Mape
         # print("incidencias answers", simplejson.dumps(answers, indent=4) )
         if answers or folio:
             metadata = self.lkf_api.get_metadata(form_id=self.BITACORA_INCIDENCIAS)
-            metadata.update(self.get_record_by_folio(folio, self.BITACORA_INCIDENCIAS, select_columns={'_id':1}, limit=1))
+            # Por _id y no por folio: es la incidencia que ya pasó el permiso.
+            metadata.update(self.get_record_by_id(antes['_id'], select_columns=['_id', 'answers']))
+            answers = {**self._incidencia_answers_desconocidas(metadata.get('answers')), **answers}
             metadata.update({
                     'properties': {
                         "device_properties":{
