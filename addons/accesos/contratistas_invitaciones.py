@@ -204,7 +204,8 @@ class InvitacionesMixin:
         if primera:  # corregir la solicitud no alarga la liga
             a[fx["token_vence"]] = (ahora + VIGENCIA_SOLICITUD).strftime(FECHA_HORA)
         self.sync_yo_remoto().upsert(self.CONEXIONES_FORM, str(rec["_id"]), a, "solicitar_cuenta")
-        soporte = os.environ.get("CONTRATISTAS_CORREO_SOPORTE")
+        # En producción sale del account_settings.py de la cuenta; en local, del ambiente.
+        soporte = self.settings.config.get("CONTRATISTAS_CORREO_SOPORTE") or os.environ.get("CONTRATISTAS_CORREO_SOPORTE")
         if not soporte:
             print(f"solicitar_cuenta {rec['_id']}: falta CONTRATISTAS_CORREO_SOPORTE, nadie recibió el aviso")
         if primera and soporte:
