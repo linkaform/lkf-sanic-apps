@@ -446,13 +446,39 @@ class CumplimientoMixin:
             if malas:
                 self._cum_error(f"No se pudieron crear {len(malas)} de {len(nuevas)} filas de cumplimiento: "
                                 f"{(malas[0].get('json') or malas[0])}", 500)
+        sin_guardar = 0
         for dif, ids in cambios.items():
             # Sin threading: esa ruta no copia el JWT de la petición a los hilos.
-            self.lkf_api.patch_multi_record(dict(dif), self.CUMPLIMIENTO_FORM, record_id=ids)
+            res = self.lkf_api.patch_multi_record(dict(dif), self.CUMPLIMIENTO_FORM, record_id=ids)
+            sin_guardar += self._cum_sin_guardar(res, ids, dict(dif))
         if sobran:
-            self.lkf_api.patch_record_list({"deleted_objects": [f"/api/infosync/form_answer/{i}/" for i in sobran]})
-        return {"creadas": len(nuevas), "actualizadas": sum(len(v) for v in cambios.values()),
-                "borradas": len(sobran), "estados": estados}
+            res = self.lkf_api.patch_record_list(
+                {"deleted_objects": [f"/api/infosync/form_answer/{i}/" for i in sobran]})
+            # Regresa [(índice, respuesta)].
+            sin_guardar += self._cum_sin_guardar(res[0][1] if res else None, sobran)
+        out = {"creadas": len(nuevas), "actualizadas": sum(len(v) for v in cambios.values()),
+               "borradas": len(sobran), "estados": estados}
+        if sin_guardar:
+            out["sin_guardar"] = sin_guardar
+        return out
+
+    def _cum_sin_guardar(self, res, ids, dif=None):
+        """Cuántas de esas filas no quedaron cambiadas a `dif` (o borradas, sin `dif`).
+
+        linkaform_api no lanza si LinkaForm rechaza la escritura: sin esto, un
+        vencido que no se guardó pasa por bueno. Se reporta y no se lanza, porque
+        el motor también corre al final de otras acciones que ya se guardaron. Con
+        una respuesta mala se revisa en Mongo: un 502 se reintenta por dentro,
+        pero lo que regresa es la primera respuesta."""
+        status = (res or {}).get("status_code")
+        if status in (200, 201, 202, 204):
+            return 0
+        rows = self._ctr_find(self.CUMPLIMIENTO_FORM, {"_id": {"$in": [ObjectId(i) for i in ids]}})
+        malas = [r for r in rows if not dif or any((r.get("answers") or {}).get(c, "") != v for c, v in dif.items())]
+        if malas:
+            print(f"[cumplimiento] LinkaForm respondió {status}: {len(malas)} de {len(ids)} filas sin guardar",
+                  flush=True)
+        return len(malas)
 
     # ------------------------------------------------------------ motor
 
@@ -510,8 +536,8 @@ class CumplimientoMixin:
         res["sync"] = self.sync_cumplimiento_seguro(str(contrato_id))
         return res
 
-    def recalcular_relacion(self, relacion_id, cache=None):
-        """Sincroniza las filas asignadas a la relación y guarda su %."""
+    def recalcular_relacion(self, relacion_id, cache=None, solo_filas=False):
+        """Sincroniza las filas asignadas a la relación y guarda su % (`solo_filas` = sin el %)."""
         if not self.CUMPLIMIENTO_FORM:
             return None
         cache = {} if cache is None else cache
@@ -526,6 +552,8 @@ class CumplimientoMixin:
             f"answers.{fcu['contrato_id']}": {"$in": [None, ""]}})
         filas = self._cum_con_anteriores(lambda anio: self._cum_filas_relacion(rel, cache, anio), existentes)
         res = self._cum_sincronizar(filas, existentes, str(a.get(fr["cliente_id"]) or ""), cache)
+        if solo_filas:
+            return {**res, "relacion": str(relacion_id)}
         rows = self._ctr_find(self.CUMPLIMIENTO_FORM, {f"answers.{fcu['relacion_id']}": str(relacion_id)})
         pct = porcentaje([label(ESTADOS_MANUALES, (r.get("answers") or {}).get(fcu["estado_manual"]))
                           or label(ESTADOS, (r.get("answers") or {}).get(fcu["estado"])) or "En plazo"
@@ -645,11 +673,13 @@ class CumplimientoMixin:
             self.recalcular_relacion(str(a.get(f["relacion_id"])))
         return self.cum_fila_out(self._ctr_get(self.CUMPLIMIENTO_FORM, cumplimiento_id))
 
-    def recalcular_cumplimiento(self, contrato_id=None, relacion_id=None):
+    def recalcular_cumplimiento(self, contrato_id=None, relacion_id=None, empresa_id=None):
         """Recalcula un contrato, una relación (con sus contratos) o todo lo de mi empresa.
 
-        Para soporte y para la corrida diaria (cambio de periodo y vencidos)."""
-        mi_empresa = self.ctr_empresa_activa_id()
+        Para soporte y para la corrida diaria (cambio de periodo y vencidos), que
+        pasa `empresa_id`. Al recalcular todo, un registro que falla se reporta con
+        "error" y los demás siguen."""
+        mi_empresa = empresa_id or self.ctr_empresa_activa_id()
         cache, out = {}, []
         if contrato_id:
             self._ctr_contrato_visible(contrato_id)
@@ -658,9 +688,34 @@ class CumplimientoMixin:
         rel_ids = [str(relacion_id)] if relacion_id else self._cum_relaciones_visibles(mi_empresa)
         if relacion_id:
             self._rel_visible(relacion_id, mi_empresa)
+
+        def correr(tipo, fn, rec_id, *args, **kw):
+            try:
+                return fn(rec_id, *args, **kw)
+            except Exception as e:  # noqa: BLE001
+                if relacion_id:
+                    raise
+                print(f"[cumplimiento] {tipo} {rec_id} no se pudo recalcular: {e}", flush=True)
+                return {tipo: rec_id, "error": str(e)[:300]}
+
         fc = self.ctr_f["contratos_de_servicio"]
         for rid in rel_ids:
-            for c in self._ctr_find(self.CONTRATOS_FORM, {f"answers.{fc['relacion_id']}": rid}):
-                out.append(self.recalcular_contrato(str(c["_id"]), cache))
-            out.append(self.recalcular_relacion(rid, cache))
+            cache = {}  # por relación: los documentos se releen durante una corrida larga
+            # Primero las filas de la relación: lo limitante de ahí también decide el
+            # estatus de sus contratos. Su % va al final porque cuenta las de todos.
+            filas_rel = correr("relacion", self.recalcular_relacion, rid, cache, solo_filas=True)
+            contratos = correr("relacion", lambda r: self._ctr_find(
+                self.CONTRATOS_FORM, {f"answers.{fc['relacion_id']}": r}), rid)
+            if isinstance(contratos, dict):  # no se pudieron leer: sigue con la otra relación
+                out.append(contratos)
+                continue
+            for c in contratos:
+                out.append(correr("contrato", self.recalcular_contrato, str(c["_id"]), cache))
+            res = correr("relacion", self.recalcular_relacion, rid, cache)
+            # Los cambios de filas se hicieron en la primera vuelta; si algo quedó sin
+            # guardar, la segunda lo volvió a intentar y manda su resultado.
+            if filas_rel and res and "error" not in res:
+                for k in ("creadas", "actualizadas", "borradas"):
+                    res[k] = max(res.get(k, 0), filas_rel.get(k, 0))
+            out.append(res)
         return [x for x in out if x]

@@ -131,7 +131,7 @@ class SyncError(Exception):
 
 # Esperas antes de cada reintento de una sync en fondo (hasta 3 reintentos):
 # 2.5 min de espera más lo que tarde cada intento (hasta 180 s si es timeout).
-# La cola persistente va con el cron de 2612-1865.
+# Falta la cola persistente: puede ser otra tarea de tareas_diarias.py.
 ESPERAS_REINTENTO = (5, 30, 120)
 
 
