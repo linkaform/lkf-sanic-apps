@@ -297,11 +297,12 @@ class DocumentosMixin:
             lectura = simplejson.loads(a[f["lectura_ia"]]) if a.get(f["lectura_ia"]) else None
         except (ValueError, TypeError):
             lectura = None
-        def motivo(x, decision):
+        def revision(x):
             # Pendiente: es la nota de la IA para el revisor y puede citar el prompt del cliente.
             ajeno = str(x.get(f["aprobacion_cliente_id"]) or "") != str(mi_empresa or "")
-            m = x.get(f["aprobacion_motivo"])
-            return {"motivo": m} if m and not (decision == "Pendiente" and ajeno) else {}
+            if ajeno and (label(DECISIONES, x.get(f["aprobacion_decision"])) or "Pendiente") == "Pendiente":
+                return {}
+            return {k: x[f[f"aprobacion_{k}"]] for k in ("revisor", "fecha", "motivo") if x.get(f[f"aprobacion_{k}"])}
 
         out = {
             "id": str(rec["_id"]),
@@ -332,9 +333,7 @@ class DocumentosMixin:
             "aprobaciones": [{
                 "cliente": {"id": str(x.get(f["aprobacion_cliente_id"]) or ""), "nombre": x.get(f["aprobacion_cliente"]) or ""},
                 "decision": label(DECISIONES, x.get(f["aprobacion_decision"])) or "Pendiente",
-                **({"revisor": x[f["aprobacion_revisor"]]} if x.get(f["aprobacion_revisor"]) else {}),
-                **({"fecha": x[f["aprobacion_fecha"]]} if x.get(f["aprobacion_fecha"]) else {}),
-                **motivo(x, label(DECISIONES, x.get(f["aprobacion_decision"])) or "Pendiente"),
+                **revision(x),
             } for x in a.get(f["aprobaciones"]) or []],
         }
         decs = [x["decision"] for x in out["aprobaciones"]]
