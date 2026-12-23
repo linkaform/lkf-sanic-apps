@@ -895,7 +895,7 @@ class EmpleadosMixin:
             fd = self.ctr_f["documentos_de_cumplimiento"]
             for d in self._ctr_find(self.DOCUMENTOS_FORM, {f"answers.{fd['dueno_empleado_id']}": empleado_id},
                                     sort=[("updated_at", -1)]):
-                out = self.doc_out(d)
+                out = self.doc_out(d, self.ctr_empresa_activa_id())
                 rid = (out.get("requerimiento") or {}).get("id")
                 if rid and rid not in docs:
                     docs[rid] = out

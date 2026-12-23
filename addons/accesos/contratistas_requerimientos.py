@@ -29,6 +29,7 @@ UNIDADES_AVISO = ["días", "semanas", "meses"]
 ESTATUS = ["Activo", "Inactivo"]
 DIA_LIMITE = 17
 CALIFICACION_MINIMA = 80
+MAX_PROMPT_IA = 2000
 
 
 def codigo_sistema(texto, n=24):
@@ -48,7 +49,34 @@ class RequerimientosMixin:
         if not self.REQUERIMIENTOS_FORM:
             self._req_error("La forma Requerimientos de cumplimiento no está instalada en esta cuenta.", 409)
 
+    def _req_es_mi_cuenta(self):
+        """¿El usuario es de la empresa de la cuenta? Un contratista con acceso a
+        ella no ve ni cambia qué le pide el cliente a la IA."""
+        propia = self.ctr_empresa_propia() if getattr(self, "EMPRESAS_FORM", None) else None
+        return bool(propia) and self.ctr_empresa_activa_id() == str(propia["_id"])
+
+    def _req_solo_mi_cuenta(self):
+        if not self._req_es_mi_cuenta():
+            self._req_error("Solo la empresa de la cuenta puede configurar la revisión con IA.", 403)
+
+    def _req_criterios_in(self, criterios):
+        f = self.ctr_f["requerimientos_de_cumplimiento"]
+        return [{f["criterio"]: str(c).strip()} for c in criterios or [] if str(c).strip()]
+
+    def _req_prompt_in(self, prompt):
+        prompt = str(prompt or "").strip()
+        if len(prompt) > MAX_PROMPT_IA:
+            self._req_error(f"El prompt para la IA puede tener hasta {MAX_PROMPT_IA} caracteres.")
+        return prompt
+
     # -------------------------------------------------------------- salida
+
+    def _req_out_config(self, rec, mi_cuenta):
+        """req_out + prompt_ia. Va aparte: req_out también arma lo que ve el contratista."""
+        out = self.req_out(rec)
+        if mi_cuenta:
+            out["prompt_ia"] = (rec.get("answers") or {}).get(self.ctr_f["requerimientos_de_cumplimiento"]["prompt_ia"]) or ""
+        return out
 
     def req_out(self, rec):
         f = self.ctr_f["requerimientos_de_cumplimiento"]
@@ -176,7 +204,7 @@ class RequerimientosMixin:
                       f["aviso_repetir"]: opt("Sí") if aviso.get("repetir") else opt("No")})
         else:
             a[f["aviso_activo"]] = opt("No")
-        a[f["criterios"]] = [{f["criterio"]: str(c).strip()} for c in r.get("criterios") or [] if str(c).strip()]
+        a[f["criterios"]] = self._req_criterios_in(r.get("criterios"))
         ejemplo = r.get("documento_ejemplo")
         if isinstance(ejemplo, dict) and str(ejemplo.get("file_url") or "").startswith("http"):
             a[f["documento_ejemplo"]] = [{"file_name": ejemplo.get("name") or "ejemplo", "file_url": ejemplo["file_url"]}]
@@ -260,17 +288,19 @@ class RequerimientosMixin:
         total = self.cr.count_documents(q)
         rows = self._ctr_find(self.REQUERIMIENTOS_FORM, match, sort=[(f"answers.{f['nombre']}", 1)],
                               skip=max(0, _int(offset)), limit=max(1, min(_int(limit, 25), 200)))
-        return {"items": [self.req_out(r) for r in rows], "total": total}
+        mi_cuenta = self._req_es_mi_cuenta()
+        return {"items": [self._req_out_config(r, mi_cuenta) for r in rows], "total": total}
 
     def get_requerimiento(self, requerimiento_id):
         self._req_requiere_forma()
         rec = self._ctr_get(self.REQUERIMIENTOS_FORM, requerimiento_id)
         if not rec:
             self._req_error("El requerimiento no existe.", 404)
-        return self.req_out(rec)
+        return self._req_out_config(rec, self._req_es_mi_cuenta())
 
     def save_requerimiento(self, requerimiento, requerimiento_id=None):
-        """Alta (sin id) o edición completa (con id: se manda el requerimiento entero)."""
+        """Alta (sin id) o edición completa (con id: se manda el requerimiento entero).
+        Sin la llave prompt_ia se conserva el guardado."""
         self._req_requiere_forma()
         r = requerimiento if isinstance(requerimiento, dict) else {}
         a = self._req_answers_in(r)
@@ -279,15 +309,42 @@ class RequerimientosMixin:
             self._req_nombre_libre(a[f["nombre"]], excepto=requerimiento_id)
             if a.get(f["codigo"]):
                 self._req_codigo_libre(a[f["codigo"]], excepto=requerimiento_id)
+        actual = self._ctr_get(self.REQUERIMIENTOS_FORM, requerimiento_id) if requerimiento_id else None
+        if requerimiento_id and not actual:
+            self._req_error("El requerimiento no existe.", 404)
+        if "prompt_ia" in r and self._req_es_mi_cuenta():
+            prompt = self._req_prompt_in(r["prompt_ia"])
+        else:
+            prompt = ((actual or {}).get("answers") or {}).get(f["prompt_ia"])
+        if prompt:
+            a[f["prompt_ia"]] = prompt
         if requerimiento_id:
-            if not self._ctr_get(self.REQUERIMIENTOS_FORM, requerimiento_id):
-                self._req_error("El requerimiento no existe.", 404)
             self._ctr_patch(self.REQUERIMIENTOS_FORM, str(requerimiento_id), a, "save_requerimiento")
         else:
             requerimiento_id = self._ctr_post(self.REQUERIMIENTOS_FORM, a, "save_requerimiento")
             if not requerimiento_id:
                 self._req_error("LinkaForm no regresó el id del requerimiento.", 500)
         self._req_recalcular(str(requerimiento_id))
+        return self.get_requerimiento(str(requerimiento_id))
+
+    def save_revision_ia(self, requerimiento_id, criterios, prompt_ia):
+        """Configuraciones › Revisión con IA: cambia solo los criterios y el prompt."""
+        self._req_requiere_forma()
+        self._req_solo_mi_cuenta()
+        rec = self._ctr_get(self.REQUERIMIENTOS_FORM, requerimiento_id)
+        if not rec:
+            self._req_error("El requerimiento no existe.", 404)
+        f = self.ctr_f["requerimientos_de_cumplimiento"]
+        a = dict(rec.get("answers") or {})
+        if label(TIPOS, a.get(f["tipo"])) not in (None, "Documento"):
+            self._req_error("La revisión con IA es solo para requerimientos de tipo Documento.")
+        a[f["criterios"]] = self._req_criterios_in(criterios)
+        prompt = self._req_prompt_in(prompt_ia)
+        if prompt:
+            a[f["prompt_ia"]] = prompt
+        else:
+            a.pop(f["prompt_ia"], None)
+        self._ctr_patch(self.REQUERIMIENTOS_FORM, str(requerimiento_id), a, "save_revision_ia")
         return self.get_requerimiento(str(requerimiento_id))
 
     def get_aplicacion_requerimiento(self, requerimiento_id):
