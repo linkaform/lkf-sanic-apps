@@ -17,12 +17,14 @@ import base64
 import hashlib
 import time
 
+from .contratistas_contratos import opt
 
 QR_PREFIJO_EMPLEADO = "EMP:"
 VIGENCIA_QR_MAX = 720  # horas (30 días)
 ADELANTO_MAX = 300  # segundos que puede ir adelantado el reloj de la otra cuenta
 RELEER_LLAVE = 3600  # si la firma no pasa, la llave se vuelve a pedir una vez por hora
 VIDA_LLAVE = 24 * 3600  # y aunque pase, cada día
+GRACIA_LLAVE = 3 * VIDA_LLAVE  # lo más que se usa si la otra cuenta no responde
 COLECCION_LLAVES = "sync_llaves"
 
 _B36 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -147,7 +149,7 @@ class QrTemporalMixin:
         fr = self.ctr_f["relaciones_entre_empresas"]
         rel = self._ctr_find(self.RELACIONES_FORM, {f"answers.{fr['cliente_id']}": str(propia.get("_id") or ""),
                                                     f"answers.{fr['contratista_id']}": duena}, one=True)
-        return self.sync_conexion(str(rel["_id"]), "Cliente") if rel else None
+        return self.sync_conexion(str(rel["_id"]), "Cliente", ("Aceptada", "Suspendida")) if rel else None
 
     def _qr_firma_valida(self, qr, empleado_id):
         """¿Lo firmó quien debe? La cuenta del contratista si está conectada (ahí no vale la
@@ -161,12 +163,15 @@ class QrTemporalMixin:
         guardada = self._qr_llaves().find_one({"_id": clave}) or {}
         edad = ahora - (guardada.get("leida") or 0)
         pasa = bool(guardada.get("llave")) and firma_valida(qr, guardada["llave"])
+        if (con.get("answers") or {}).get(self.ctr_f["conexiones_entre_cuentas"]["estado"]) == opt("Suspendida"):
+            return pasa  # suspendida: no se le habla a la otra cuenta, pero tampoco firma esta
         if edad < (VIDA_LLAVE if pasa else RELEER_LLAVE):
             return pasa
         try:
             llave = (self.sync_llamar(con, "ping", {}) or {}).get("qr_llave")
-        except Exception:  # noqa: BLE001
-            if guardada.get("llave"):  # la otra cuenta no responde: vale lo que ya se sabía
+        except Exception as e:  # noqa: BLE001
+            # La otra cuenta no responde: vale lo que ya se sabía, por unos días.
+            if guardada.get("llave") and edad < GRACIA_LLAVE and getattr(e, "status", None) not in (401, 403):
                 return pasa
             raise
         if not llave:
