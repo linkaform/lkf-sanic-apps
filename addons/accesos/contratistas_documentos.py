@@ -200,8 +200,10 @@ class DocumentosMixin:
             if not decisiones[-1][0]:
                 # Decidido antes de que se guardara la marca: sale de la aprobación vigente.
                 x = next((x for x in a.get(f["aprobaciones"]) or [] if str(x.get(f["aprobacion_cliente_id"]) or "") == mia), {})
-                if label(DECISIONES, x.get(f["aprobacion_decision"])) in ("Aprobado", "Rechazado"):
-                    ia = str(x.get(f["aprobacion_revisor"]) or "").startswith("IA (")
+                revisor = str(x.get(f["aprobacion_revisor"]) or "")
+                # La constancia de una sesión nace aceptada: nadie la revisó.
+                if revisor != "Sesión" and label(DECISIONES, x.get(f["aprobacion_decision"])) in ("Aprobado", "Rechazado"):
+                    ia = revisor.startswith("IA (")
                     decisiones[-1] = ("IA" if ia else "Persona", x.get(f["aprobacion_fecha"]))
             for quien, fecha in decisiones:
                 mes = cuenta.get(str(fecha or "")[:7])
