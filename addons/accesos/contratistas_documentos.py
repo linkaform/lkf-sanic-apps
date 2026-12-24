@@ -283,12 +283,12 @@ class DocumentosMixin:
             return todos
         return [c for c in todos if empresa_id in str(c.get(f["comentario_cliente_id"]) or empresa_id).split(",")]
 
-    def _doc_sellar_comentarios(self, a, nuevos):
-        """Antes de compartirlo con más clientes: los comentarios viejos no dicen de quién
-        son, así que se quedan solo con los clientes que ya los veían."""
+    def _doc_sellar_comentarios(self, a, quedan):
+        """Antes de cambiar con quién se comparte (`quedan`: la lista completa): los comentarios
+        viejos no dicen de quién son, así que se quedan solo con los clientes que ya los veían."""
         f = self.ctr_f["documentos_de_cumplimiento"]
         previos = [str(x.get(f["compartido_con_id"]) or "") for x in a.get(f["compartido_con"]) or []]
-        if previos and set(nuevos) - set(previos):
+        if previos and set(quedan) != set(previos):
             a[f["comentarios"]] = [c if c.get(f["comentario_cliente_id"]) else {**c, f["comentario_cliente_id"]: ",".join(previos)}
                                    for c in a.get(f["comentarios"]) or []]
 
@@ -303,7 +303,9 @@ class DocumentosMixin:
         nada de los demás (con quién más se compartió, qué decidieron o comentaron, sus contratos)."""
         f = self.ctr_f["documentos_de_cumplimiento"]
         a = dict(a or {})
-        otros = any(str(x.get(f["compartido_con_id"]) or "") != cliente_id for x in a.get(f["compartido_con"]) or [])
+        # También cuentan los clientes a los que ya se les quitó: su decisión sigue en las versiones.
+        otros = (self._eqv_excluidos(a) | {str(x.get(f["compartido_con_id"]) or "") for x in a.get(f["compartido_con"]) or []}
+                 ) - {cliente_id}
         suyos = []
         for c in self._doc_comentarios_para(a, cliente_id):
             de_todos = {k: v for k, v in c.items() if k != f["comentario_cliente_id"]}
@@ -474,18 +476,22 @@ class DocumentosMixin:
             if dueno_tipo not in AMBITOS:
                 self._doc_error(f"dueno_tipo no válido: {dueno_tipo}.")
             match[f"answers.{f['dueno_tipo']}"] = opt(dueno_tipo)
-        for valor, campo in ((empresa_id, "dueno_empresa_id"), (empleado_id, "dueno_empleado_id"),
-                             (requerimiento_id, "requerimiento_id")):
+        for valor, campo in ((empresa_id, "dueno_empresa_id"), (empleado_id, "dueno_empleado_id")):
             if valor:
                 match[f"answers.{f[campo]}"] = str(valor)
-        if contrato_id:
-            match[f"answers.{f['contratos']}.{f['contratos_id']}"] = str(contrato_id)
-        if search and search.strip():
-            rx = {"$regex": re.escape(search.strip()), "$options": "i"}
-            match["$and"].append({"$or": [{f"answers.{f[k]}": rx} for k in
-                                          ("nombre", "folio", "requerimiento", "dueno_empleado")]})
         rows = self._ctr_find(self.DOCUMENTOS_FORM, match, sort=[("updated_at", -1)])
         items = [self.doc_out(r, mi_empresa) for r in rows]
+        # Requerimiento, contratos y búsqueda se filtran sobre lo que esta empresa puede ver: en
+        # la consulta revelarían los de otro cliente, y no encontrarían el requerimiento suyo.
+        if requerimiento_id:
+            items = [d for d in items if (d.get("requerimiento") or {}).get("id") == str(requerimiento_id)]
+        if contrato_id:
+            items = [d for d in items if any(c["id"] == str(contrato_id) for c in d["contratos"])]
+        if search and search.strip():
+            texto = search.strip().lower()
+            items = [d for d in items if any(texto in str(x or "").lower() for x in (
+                d["nombre"], d["folio"], (d.get("requerimiento") or {}).get("nombre"),
+                (d["dueno"].get("empleado") or {}).get("nombre")))]
         if estatus:  # se filtra después: Vencido se calcula al leer
             estatus = [estatus] if isinstance(estatus, str) else estatus
             items = [d for d in items if d["estatus"] in estatus]
@@ -776,6 +782,8 @@ class DocumentosMixin:
         a[f["comentarios"]] = list(a.get(f["comentarios"]) or []) + [{
             f["comentario_autor"]: self._ctr_autor(), f["comentario_fecha"]: self._doc_ahora(),
             f["comentario_texto"]: texto,
-            **({f["comentario_cliente_id"]: mi_empresa} if mi_empresa != str(a.get(f["dueno_empresa_id"]) or "") else {})}]
+            # Lo que el dueño escribe sin compartirlo con nadie es solo suyo.
+            **({f["comentario_cliente_id"]: mi_empresa} if mi_empresa != str(a.get(f["dueno_empresa_id"]) or "")
+               or not a.get(f["compartido_con"]) else {})}]
         self._ctr_patch(self.DOCUMENTOS_FORM, str(documento_id), a, "comment_documento")
         return self.get_documento(documento_id)
