@@ -3231,6 +3231,13 @@ async def post_get_qr_empleado(request: Request):
     return json({"data": response}, status=200)
 
 
+@accesos_bp.post("/empleados/notificar_empleados")
+async def post_notificar_empleados(request: Request):
+    p = _ocr_payload(request)
+    response = await asyncio.to_thread(service.notificar_empleados, p.get("empleado_ids"), p.get("tipo") or "documentos")
+    return json({"data": response}, status=200)
+
+
 @accesos_bp.post("/empleados/buscar_qr_caseta")
 async def post_buscar_qr_caseta(request: Request):
     response = await asyncio.to_thread(service.buscar_qr_caseta, _ocr_payload(request).get("qr_code"))
