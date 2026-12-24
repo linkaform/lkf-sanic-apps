@@ -1385,7 +1385,7 @@ class SyncContratosMixin(ColaSyncMixin):
         x[f["aprobaciones"]] = [mia]
         # El estatus de cada versión es el de aquí: el de allá puede ser la decisión de otro cliente.
         aqui = ea.get(f["versiones"]) or []
-        propios = (f["version_estatus"], f["version_motivo_rechazo"])
+        propios = tuple(f[k] for k in ("version_estatus", "version_motivo_rechazo", "version_decidio", "version_decidio_fecha"))
         x[f["versiones"]] = [{**{k: y for k, y in v.items() if k not in propios},
                               **({k: aqui[n][k] for k in propios if aqui[n].get(k)} if n < len(aqui)
                                  else {f["version_estatus"]: _opt("Por revisar")})}

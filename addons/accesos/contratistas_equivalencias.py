@@ -256,7 +256,7 @@ class EquivalenciasMixin:
         def para(a):
             a = self._doc_vista_cliente(a, cliente_id, contratos)
             # Allá cada versión conserva el estatus que ese cliente le dio.
-            ajenos = (f["version_estatus"], f["version_motivo_rechazo"])
+            ajenos = [f[k] for k in ("version_estatus", "version_motivo_rechazo", "version_decidio", "version_decidio_fecha")]
             a[f["versiones"]] = [{k: v for k, v in x.items() if k not in ajenos} for x in a.get(f["versiones"]) or []]
             return a
         return para
