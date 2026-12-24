@@ -89,6 +89,11 @@ CONTRATISTAS_FIELDS = {
         'notif_correo': 'ea4113e890ba365d77b59881',
         'notif_correo_enviado': '7272ce8e851b30bdbb21b8d2',
         'notif_portal': '39893d28cea522d74464e114',
+        'equivalencias': 'e9547beb2bf76405824ccddd',
+        'eqv_requerimiento_id': 'f4d0fa5dfa0f51e41046076c',
+        'eqv_requerimiento': '61caf1966269d938df0bf52b',
+        'eqv_mio_id': '44bf921fd550635ee7bb82ad',
+        'eqv_mio': 'f85809bbb946d9a82805c6ff',
     },
     'recursos_de_contrato': {
         'tipo': '2ef724862ad02a11e346df52',
