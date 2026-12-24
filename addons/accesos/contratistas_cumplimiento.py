@@ -518,10 +518,6 @@ class CumplimientoMixin:
         existentes = self._ctr_find(self.CUMPLIMIENTO_FORM, {f"answers.{fcu['contrato_id']}": str(contrato_id)})
         filas = self._cum_con_anteriores(lambda anio: self._cum_filas_contrato(rec, cache, anio), existentes)
         res = self._cum_sincronizar(filas, existentes, str(a.get(fc["cliente_id"]) or ""), cache)
-        propia = str((self.ctr_empresa_propia() or {}).get("_id") or "")
-        if res.get("creadas") and propia and propia == str(a.get(fc["contratista_id"]) or ""):
-            # Un cliente de esta misma cuenta me pide algo nuevo: se le comparte lo que ya tengo.
-            self._sync_en_fondo((self.sync_compartir_relacion, (str(a.get(fc["relacion_id"]) or ""),), {}))
 
         # % del contrato (los tres anillos) y estatus.
         rows = self._ctr_find(self.CUMPLIMIENTO_FORM, {f"answers.{fcu['contrato_id']}": str(contrato_id)})
@@ -558,7 +554,15 @@ class CumplimientoMixin:
         res.pop("estados", None)
         res.update({"contrato": str(contrato_id), "estatus": despues, "cumplimiento_pct": nuevos[fc["cumplimiento_pct"]]})
         res["sync"] = self.sync_cumplimiento_seguro(str(contrato_id))
+        self._cum_compartir_nuevas(res, a.get(fc["contratista_id"]), a.get(fc["relacion_id"]))
         return res
+
+    def _cum_compartir_nuevas(self, res, contratista_id, relacion_id):
+        """Un cliente de esta misma cuenta me pide algo nuevo: se le comparte lo que ya
+        tengo. Al final del recálculo, que ya leyó los documentos."""
+        propia = str((self.ctr_empresa_propia() or {}).get("_id") or "") if res.get("creadas") else ""
+        if propia and relacion_id and propia == str(contratista_id or ""):
+            self._sync_en_fondo((self.sync_compartir_relacion, (str(relacion_id),), {}))
 
     def recalcular_relacion(self, relacion_id, cache=None, solo_filas=False):
         """Sincroniza las filas asignadas a la relación y guarda su % (`solo_filas` = sin el %)."""
@@ -577,6 +581,7 @@ class CumplimientoMixin:
         filas = self._cum_con_anteriores(lambda anio: self._cum_filas_relacion(rel, cache, anio), existentes)
         res = self._cum_sincronizar(filas, existentes, str(a.get(fr["cliente_id"]) or ""), cache)
         if solo_filas:
+            self._cum_compartir_nuevas(res, a.get(fr["contratista_id"]), relacion_id)
             return {**res, "relacion": str(relacion_id)}
         rows = self._ctr_find(self.CUMPLIMIENTO_FORM, {f"answers.{fcu['relacion_id']}": str(relacion_id)})
         pct = porcentaje([label(ESTADOS_MANUALES, (r.get("answers") or {}).get(fcu["estado_manual"]))
@@ -588,6 +593,7 @@ class CumplimientoMixin:
                             "motor_cumplimiento")
         res.pop("estados", None)
         res.update({"relacion": str(relacion_id), "cumplimiento_pct": pct})
+        self._cum_compartir_nuevas(res, a.get(fr["contratista_id"]), relacion_id)
         return res
 
     def cum_despues_de_contrato(self, contrato_id):

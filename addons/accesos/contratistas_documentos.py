@@ -36,6 +36,8 @@ AMBITOS = ["Empresa", "Persona", "Equipo"]
 ESTATUS_DOC = ["Por revisar", "Aceptado", "Rechazado", "Vencido"]
 DECISIONES = ["Pendiente", "Aprobado", "Rechazado"]
 ORIGENES = ["Carga", "Carga masiva", "Sesión"]
+# En `compartido_con_requerimiento_id`: el cliente lo tiene, pero no cubre nada que él pida.
+SIN_REQUERIMIENTO = "ninguno"
 MAX_COMENTARIO = 2000
 # 2612-1867: rango del umbral con que la IA aprueba sola (configuración de la cuenta).
 UMBRAL_IA_MIN, UMBRAL_IA_MAX = 70, 95
@@ -329,7 +331,10 @@ class DocumentosMixin:
                 if label(DECISIONES, mia.get(f["aprobacion_decision"])) == "Rechazado" and mia.get(f["aprobacion_motivo"]):
                     a[f["versiones"]][-1][f["version_motivo_rechazo"]] = mia[f["aprobacion_motivo"]]
         suyo = next(iter(a[f["compartido_con"]]), {})
-        if suyo.get(f["compartido_con_requerimiento_id"]):
+        if suyo.get(f["compartido_con_requerimiento_id"]) == SIN_REQUERIMIENTO:
+            a.pop(f["requerimiento_id"], None)
+            a.pop(f["requerimiento"], None)
+        elif suyo.get(f["compartido_con_requerimiento_id"]):
             a[f["requerimiento_id"]] = suyo[f["compartido_con_requerimiento_id"]]
             a[f["requerimiento"]] = suyo.get(f["compartido_con_requerimiento"]) or ""
         return a
@@ -420,11 +425,15 @@ class DocumentosMixin:
         rec = self._ctr_get(self.DOCUMENTOS_FORM, documento_id) if documento_id else None
         if not rec:
             self._doc_error("El documento no existe.", 404)
-        a = rec.get("answers") or {}
-        compartido = {str(x.get(f["compartido_con_id"]) or "") for x in a.get(f["compartido_con"]) or []}
-        if mi_empresa != str(a.get(f["dueno_empresa_id"]) or "") and mi_empresa not in compartido:
+        if not self._doc_puede_ver(rec.get("answers") or {}, mi_empresa):
             self._doc_error("No tienes acceso a este documento.", 403)
         return rec
+
+    def _doc_puede_ver(self, a, mi_empresa):
+        """El dueño, o un cliente con quien se compartió."""
+        f = self.ctr_f["documentos_de_cumplimiento"]
+        return mi_empresa in {str(a.get(f["dueno_empresa_id"]) or "")} | {
+            str(x.get(f["compartido_con_id"]) or "") for x in a.get(f["compartido_con"]) or []}
 
     def _doc_nombre_requerimiento(self, req_id, mi_empresa):
         """Nombre del requerimiento, o None si no existe. Primero el catálogo de la
@@ -652,8 +661,8 @@ class DocumentosMixin:
             ajenos = [i for i in pedidos if i not in clientes]
             if ajenos:
                 self._doc_error("Solo puedes compartir con tus clientes activos.", 403)
-            a[f["no_compartir_con"]] = ",".join(i for i in clientes if i not in pedidos)
             piden = self._eqv_clientes(a)
+            a[f["no_compartir_con"]] = ",".join(i for i in piden if i not in pedidos)
             clientes = {i: piden.get(i) or (clientes[i], None) for i in pedidos}
         a[f["compartido_con"]], a[f["aprobaciones"]] = [], []
         for i, (n, req) in clientes.items():

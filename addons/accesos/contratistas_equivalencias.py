@@ -19,10 +19,12 @@ textos de su contrato con su propio catálogo.
 import re
 
 from .contratistas_contratos import label, opt
+from .contratistas_documentos import SIN_REQUERIMIENTO
 from .contratistas_mapeo import HOMOLOGA, NIVELES, SUGIERE, _norm, similitud
 
 LETRA_PERIODICIDAD = {"B": "Bimestral", "T": "Trimestral", "C": "Cuatrimestral", "S": "Semestral"}
 UNICA = "Única"
+MAX_FALLOS = 3  # documentos que no se guardan antes de dejar el resto para el reintento
 
 
 def periodicidad_de(clave):
@@ -110,8 +112,9 @@ class EquivalenciasMixin:
 
     # --------------------------------------------------------- documentos
 
-    def _eqv_para(self, a, pedidos, mapa):
-        """Requerimiento de ese cliente que cubre el documento, o None si no lo pide."""
+    def _eqv_para(self, a, pedidos, mapa, tiene=None):
+        """Requerimiento de ese cliente que cubre el documento, o None si no lo pide. Si le
+        sirven dos, se queda con el que ya `tiene`."""
         f = self.ctr_f["documentos_de_cumplimiento"]
         mio = str(a.get(f["requerimiento_id"]) or "")
         if not mio:
@@ -121,8 +124,9 @@ class EquivalenciasMixin:
         canon = self._eqv_canon(mio, mapa)
         nivel = label(NIVELES, a.get(f["dueno_tipo"])) or "Empresa"
         periodo = periodicidad_de(a.get(f["periodo_clave"]))
-        return next((p for p in pedidos.values() if p["nivel"] == nivel and p["periodicidad"] in (UNICA, periodo)
-                     and self._eqv_canon(p["id"], mapa) == canon), None)
+        sirven = {i: p for i, p in pedidos.items() if p["nivel"] == nivel and p["periodicidad"] in (UNICA, periodo)
+                  and self._eqv_canon(i, mapa) == canon}
+        return sirven.get(tiene) or next(iter(sirven.values()), None)
 
     def _eqv_excluidos(self, a):
         """Clientes a los que el dueño se lo quitó a mano: no se les vuelve a compartir solo."""
@@ -132,7 +136,8 @@ class EquivalenciasMixin:
         """Id del requerimiento con que ese cliente tiene el documento."""
         f = self.ctr_f["documentos_de_cumplimiento"]
         x = next((x for x in a.get(f["compartido_con"]) or [] if str(x.get(f["compartido_con_id"]) or "") == cliente_id), {})
-        return str(x.get(f["compartido_con_requerimiento_id"]) or a.get(f["requerimiento_id"]) or "")
+        suyo = str(x.get(f["compartido_con_requerimiento_id"]) or a.get(f["requerimiento_id"]) or "")
+        return "" if suyo == SIN_REQUERIMIENTO else suyo
 
     def _eqv_clientes(self, a):
         """{cliente_id: (nombre, su requerimiento o None)} de los clientes que piden este
@@ -161,7 +166,11 @@ class EquivalenciasMixin:
         previos = [str(x.get(f["compartido_con_id"]) or "") for x in a.get(f["compartido_con"]) or []]
         self._doc_sellar_comentarios(a, [*previos, cliente_id])
         nuevo = {f["compartido_con_id"]: cliente_id, f["compartido_con_nombre"]: cliente}
-        if req and req["id"] != str(a.get(f["requerimiento_id"]) or ""):
+        mio = str(a.get(f["requerimiento_id"]) or "")
+        if not req and mio and not self._ctr_get(self.REQUERIMIENTOS_FORM, mio):
+            # El documento lleva el requerimiento de otro cliente: a este no se le dice cuál.
+            nuevo[f["compartido_con_requerimiento_id"]] = SIN_REQUERIMIENTO
+        if req and req["id"] != mio:
             nuevo.update({f["compartido_con_requerimiento_id"]: req["id"], f["compartido_con_requerimiento"]: req["nombre"]})
         a[f["compartido_con"]] = [x for x in a.get(f["compartido_con"]) or []
                                   if str(x.get(f["compartido_con_id"]) or "") != cliente_id] + [nuevo]
@@ -181,17 +190,20 @@ class EquivalenciasMixin:
 
         - No lo tiene y lo pide: se comparte (salvo que el dueño se lo haya quitado).
         - Lo tiene con otro requerimiento suyo: se cambia y lo vuelve a revisar.
-        - Se le quitó la equivalencia: regresa al mío.
+        - Se le quitó la equivalencia: ya no cubre lo que pedía.
         - Ya no lo pide (terminó el contrato): se queda como lo aprobó."""
         f = self.ctr_f["documentos_de_cumplimiento"]
         compartido = any(str(x.get(f["compartido_con_id"]) or "") == cliente_id for x in a.get(f["compartido_con"]) or [])
-        req = self._eqv_para(a, pedidos, mapa)
+        tiene = self._eqv_req_de(a, cliente_id) if compartido else None
+        req = self._eqv_para(a, pedidos, mapa, tiene)
         if not compartido:
             if not req or not en_contrato(a) or cliente_id in self._eqv_excluidos(a):
                 return False
         else:
-            tiene, mio = self._eqv_req_de(a, cliente_id), str(a.get(f["requerimiento_id"]) or "")
-            if req["id"] == tiene if req else (tiene == mio or tiene not in pedidos):
+            mio = str(a.get(f["requerimiento_id"]) or "")
+            # Sigue siendo equivalente aunque el cliente ya lo pida con otro periodo.
+            sigue = self._eqv_canon(tiene, mapa) == self._eqv_canon(mio, mapa)
+            if req["id"] == tiene if req else (sigue or tiene not in pedidos):
                 return False
         self._eqv_compartir_en(a, cliente_id, cliente, req)
         return True
@@ -199,7 +211,7 @@ class EquivalenciasMixin:
     def _eqv_aplicar(self, relacion_id):
         """Va dejando mis documentos como los pide el cliente de esa relación y entrega el
         id de cada uno que cambió. Se puede repetir: lo que ya está bien no se toca."""
-        f, fr = self.ctr_f["documentos_de_cumplimiento"], self.ctr_f["relaciones_entre_empresas"]
+        fr = self.ctr_f["relaciones_entre_empresas"]
         ra = (self._ctr_get(self.RELACIONES_FORM, str(relacion_id)) or {}).get("answers") or {}
         cliente_id, dueno_id = str(ra.get(fr["cliente_id"]) or ""), str(ra.get(fr["contratista_id"]) or "")
         propia = str((self.ctr_empresa_propia() or {}).get("_id") or "")
@@ -207,18 +219,31 @@ class EquivalenciasMixin:
             return
         pedidos, mapa = self._eqv_pedidos(relacion_id), self._eqv_mapa(self._eqv_relaciones(dueno_id))
         caso = (cliente_id, ra.get(fr["cliente"]) or "", pedidos, mapa, self._sync_sujetos_en_contrato(str(relacion_id)))
+        fallos = []
         for d in self._eqv_mis_documentos(dueno_id):
             if not self._eqv_ajustar(dict(d.get("answers") or {}), *caso):
                 continue
-            # Se relee: el PATCH reemplaza todo y pudo llegar una decisión mientras tanto.
-            a = dict((self._ctr_get(self.DOCUMENTOS_FORM, str(d["_id"])) or {}).get("answers") or {})
-            if not a or not self._eqv_ajustar(a, *caso):
+            try:
+                self._eqv_guardar_ajuste(str(d["_id"]), caso)
+            except Exception as e:  # noqa: BLE001  uno que siempre falla no detiene a los demás
+                fallos.append(e)
+                if len(fallos) >= MAX_FALLOS:
+                    break
                 continue
-            a[f["estatus"]] = opt(self._doc_estatus(a))
-            if a.get(f["versiones"]):
-                a[f["versiones"]] = a[f["versiones"]][:-1] + [{**a[f["versiones"]][-1], f["version_estatus"]: a[f["estatus"]]}]
-            self._ctr_patch(self.DOCUMENTOS_FORM, str(d["_id"]), a, "compartir_documento")
             yield str(d["_id"])
+        if fallos:
+            raise fallos[0]
+
+    def _eqv_guardar_ajuste(self, documento_id, caso):
+        f = self.ctr_f["documentos_de_cumplimiento"]
+        # Se relee: el PATCH reemplaza todo y pudo llegar una decisión mientras tanto.
+        a = dict((self._ctr_get(self.DOCUMENTOS_FORM, documento_id) or {}).get("answers") or {})
+        if not a or not self._eqv_ajustar(a, *caso):
+            return
+        a[f["estatus"]] = opt(self._doc_estatus(a))
+        if a.get(f["versiones"]):
+            a[f["versiones"]] = a[f["versiones"]][:-1] + [{**a[f["versiones"]][-1], f["version_estatus"]: a[f["estatus"]]}]
+        self._ctr_patch(self.DOCUMENTOS_FORM, documento_id, a, "compartir_documento")
 
     def _eqv_answers_para(self, relacion_id):
         """fn(answers) -> lo que se le manda a ese cliente: con su requerimiento, y sin

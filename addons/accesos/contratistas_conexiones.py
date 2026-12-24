@@ -413,7 +413,8 @@ class ConexionesMixin:
             (self.RELACIONES_FORM, [(None, fr["cliente_id"]), (None, fr["contratista_id"])]),
             (self.CONTRATOS_FORM, [(None, fc["cliente_id"]), (None, fc["contratista_id"])]),
             (self.DOCUMENTOS_FORM, [(None, fd["dueno_empresa_id"]), (fd["compartido_con"], fd["compartido_con_id"]),
-                                    (fd["aprobaciones"], fd["aprobacion_cliente_id"])]),
+                                    (fd["aprobaciones"], fd["aprobacion_cliente_id"]), (None, fd["no_compartir_con"]),
+                                    (fd["comentarios"], fd["comentario_cliente_id"])]),
             (self.CUMPLIMIENTO_FORM, [(None, F["cumplimiento_de_requerimientos"]["sujeto_empresa_id"])]),
             (getattr(getattr(self, "Employee", None), "EMPLEADOS", None), [(None, F["empleados"]["empresa_id"])]),
             (getattr(self, "ACTIVOS_FORM", None), [(None, F["activos_fijos"]["empresa_id"])]),
@@ -427,15 +428,20 @@ class ConexionesMixin:
     def _cnx_repuntar(answers, campos, viejo, nuevo):
         """answers con `viejo` cambiado por `nuevo` en esos campos; None si no lo traía."""
         a, cambio = dict(answers), False
+
+        def otro(valor):  # algunos campos llevan varios ids separados por coma
+            ids = str(valor or "").split(",")
+            return ",".join(nuevo if i == viejo else i for i in ids) if viejo in ids else None
+
         for grupo, campo in campos:
             if grupo is None:
-                if str(a.get(campo) or "") == viejo:
-                    a[campo], cambio = nuevo, True
+                if otro(a.get(campo)):
+                    a[campo], cambio = otro(a[campo]), True
             elif isinstance(a.get(grupo), list):
                 filas = []
                 for x in a[grupo]:
-                    if isinstance(x, dict) and str(x.get(campo) or "") == viejo:
-                        x, cambio = {**x, campo: nuevo}, True
+                    if isinstance(x, dict) and otro(x.get(campo)):
+                        x, cambio = {**x, campo: otro(x[campo])}, True
                     filas.append(x)
                 a[grupo] = filas
         return a if cambio else None

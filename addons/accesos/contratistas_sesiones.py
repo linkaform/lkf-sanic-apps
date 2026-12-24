@@ -472,9 +472,8 @@ class SesionesMixin:
         propia = self.ctr_empresa_propia()
         empresa_id = str(ea.get(self.ctr_f["empleados"]["empresa_id"]) or "") or (str(propia["_id"]) if propia else "")
         empresa = self._ctr_empresa_ref(empresa_id, {}) or {"razon_social": ""}
-        clientes = self._doc_clientes(empresa_id) or ({empresa_id: empresa["razon_social"]} if empresa_id else {})
         nombre_emp = ea.get(emp.employee_fields["worker_name"]) or p.get(f["participante"]) or ""
-        creados = []
+        creados, todos = [], set()
         for g in a.get(f["otorgados"]) or []:
             rid = str(g.get(f["otorgados_id"]) or "")
             ya = self._ctr_find(self.DOCUMENTOS_FORM, {f"answers.{fd['requerimiento_id']}": rid,
@@ -493,10 +492,6 @@ class SesionesMixin:
                 fd["dueno_empresa"]: empresa["razon_social"], fd["dueno_empleado_id"]: eid, fd["dueno_empleado"]: nombre_emp,
                 fd["origen"]: opt("Sesión"), fd["en_ceros"]: opt("No"), fd["estatus"]: opt("Aceptado"),
                 fd["vigencia_inicio"]: self._ctr_hoy().isoformat(),
-                fd["compartido_con"]: [{fd["compartido_con_id"]: i, fd["compartido_con_nombre"]: n} for i, n in clientes.items()],
-                fd["aprobaciones"]: [{fd["aprobacion_cliente_id"]: i, fd["aprobacion_cliente"]: n,
-                                      fd["aprobacion_decision"]: opt("Aprobado"), fd["aprobacion_revisor"]: "Sesión",
-                                      fd["aprobacion_fecha"]: ahora} for i, n in clientes.items()],
                 fd["archivo"]: archivo,
                 fd["versiones"]: [{fd["version_numero"]: 1, fd["version_archivo"]: archivo,
                                    fd["version_estatus"]: opt("Aceptado"), fd["version_subido_por"]: "Sesión",
@@ -505,11 +500,18 @@ class SesionesMixin:
                                                           fd["comentario_texto"]: f"Otorgado al aprobar la sesión {a.get(f['nombre']) or ''}."}],
                 fd["contratos"]: [],
             }
+            # Solo a quien pide lo que otorga la sesión; si nadie, queda aceptado para la propia empresa.
+            clientes = self._eqv_clientes(doc) or ({empresa_id: (empresa["razon_social"], None)} if empresa_id else {})
+            for i, (n, req) in clientes.items():
+                self._eqv_compartir_en(doc, i, n, req)
+            doc[fd["aprobaciones"]] = [{**x, fd["aprobacion_decision"]: opt("Aprobado"), fd["aprobacion_revisor"]: "Sesión",
+                                        fd["aprobacion_fecha"]: ahora} for x in doc.get(fd["aprobaciones"]) or []]
+            todos |= set(clientes)
             doc_id = self._ctr_post(self.DOCUMENTOS_FORM, doc, "otorgar_por_sesion")
             if doc_id:
                 creados.append({"id": doc_id, "requerimiento": g.get(f["otorgados_nombre"]) or "", "empleado": nombre_emp})
         if creados:
-            self._doc_recalcular(empresa_id, set(clientes))
+            self._doc_recalcular(empresa_id, todos)
         return creados
 
     def _ses_guardar_participantes(self, rec, participantes, accion):
