@@ -1445,7 +1445,8 @@ class SyncContratosMixin(ColaSyncMixin):
             versiones[-1] = ultima
             a[f["versiones"]] = versiones
         yo._ctr_patch(yo.DOCUMENTOS_FORM, documento_id, a, "sync_decision_documento")
-        return {"documento": documento_id, "estatus": estatus}
+        # El estatus del documento junta a todos los clientes: a este solo se le dice el suyo.
+        return {"documento": documento_id, "estatus": yo._doc_estatus(yo._doc_vista_cliente(a, cliente_id))}
 
     def _sync_in_cuadrar_documentos(self, yo, relacion_id, p):
         """El cliente dice qué documentos míos tiene. Se manda en segundo plano lo

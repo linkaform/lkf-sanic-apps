@@ -896,7 +896,10 @@ class EmpleadosMixin:
             fd = self.ctr_f["documentos_de_cumplimiento"]
             for d in self._ctr_find(self.DOCUMENTOS_FORM, {f"answers.{fd['dueno_empleado_id']}": empleado_id},
                                     sort=[("updated_at", -1)]):
-                out = self.doc_out(d, self.ctr_empresa_activa_id())
+                mia = self.ctr_empresa_activa_id()
+                if not self._doc_puede_ver(d.get("answers") or {}, mia):
+                    continue
+                out = self.doc_out(d, mia)
                 rid = (out.get("requerimiento") or {}).get("id")
                 if rid and rid not in docs:
                     docs[rid] = out
@@ -1202,6 +1205,8 @@ class EmpleadosMixin:
         rfc, curp = (out.get("rfc") or "").upper(), (out.get("curp") or "").upper()
         items = []
         for d in self._ctr_find(self.DOCUMENTOS_FORM, dueno, sort=[("updated_at", -1)], limit=MAX_NOMINA_XML):
+            if not self._doc_puede_ver(d.get("answers") or {}, self.ctr_empresa_activa_id()):
+                continue
             archivo = self._ctr_archivo((d.get("answers") or {}).get(fd["archivo"]))
             if not archivo or not str(archivo.get("name") or archivo.get("file_url") or "").lower().endswith(".xml"):
                 continue
