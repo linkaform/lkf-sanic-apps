@@ -962,7 +962,9 @@ class EmpleadosMixin:
         b = io.BytesIO()
         img.save(b, format="PNG")
         motivo = "Empleado vetado" if d.get("vetado") else ("Empleado desactivado" if d["estatus"] != "Activo" else None)
-        out = {"contenido": contenido, "activo": d["qr_activo"], "nombre": d["nombre"], "folio": d["folio"],
+        if not motivo and self.get_vigencia_qr()["horas"] and self._qr_conexion_de(d["id"]):
+            motivo = "Su empresa genera el QR desde su cuenta de Clave 10"  # aquí solo vale su firma
+        out = {"contenido": contenido, "activo": d["qr_activo"] and not motivo, "nombre": d["nombre"], "folio": d["folio"],
                "generado": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                "imagen": "data:image/png;base64," + base64.b64encode(b.getvalue()).decode()}
         if motivo:
