@@ -496,8 +496,6 @@ class SesionesMixin:
                 fd["versiones"]: [{fd["version_numero"]: 1, fd["version_archivo"]: archivo,
                                    fd["version_estatus"]: opt("Aceptado"), fd["version_subido_por"]: "Sesión",
                                    fd["version_fecha"]: ahora}],
-                fd["comentarios"]: [{fd["comentario_autor"]: self._ctr_autor(), fd["comentario_fecha"]: ahora,
-                                                          fd["comentario_texto"]: f"Otorgado al aprobar la sesión {a.get(f['nombre']) or ''}."}],
                 fd["contratos"]: [],
             }
             # Solo a quien pide lo que otorga la sesión; si nadie, queda aceptado para la propia empresa.
@@ -506,6 +504,9 @@ class SesionesMixin:
                 self._eqv_compartir_en(doc, i, n, req)
             doc[fd["aprobaciones"]] = [{**x, fd["aprobacion_decision"]: opt("Aprobado"), fd["aprobacion_revisor"]: "Sesión",
                                         fd["aprobacion_fecha"]: ahora} for x in doc.get(fd["aprobaciones"]) or []]
+            # Al final: al agregar clientes, lo ya comentado queda solo para el dueño.
+            doc[fd["comentarios"]] = [{fd["comentario_autor"]: self._ctr_autor(), fd["comentario_fecha"]: ahora,
+                                       fd["comentario_texto"]: f"Otorgado al aprobar la sesión {a.get(f['nombre']) or ''}."}]
             todos |= set(clientes)
             doc_id = self._ctr_post(self.DOCUMENTOS_FORM, doc, "otorgar_por_sesion")
             if doc_id:
