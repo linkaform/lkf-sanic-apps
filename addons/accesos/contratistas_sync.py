@@ -941,10 +941,16 @@ class SyncContratosMixin(ColaSyncMixin):
             with _SYNC_FILA:
                 self.sync_decision_documento(str(documento_id))
 
-    def review_documento(self, documento_id, decision, motivo=""):
-        out = super().review_documento(documento_id, decision, motivo)
-        self._sync_en_fondo((self.sync_decision_documento, (str(documento_id),), {}))
-        return out
+    def _doc_decidido(self, documento_id, dueno_id, cliente_id):
+        """Con otra cuenta: primero sale la decisión y luego, también en segundo plano, el
+        recálculo, que manda cada contrato y con muchos se pasaba de los 60 s."""
+        fr = self.ctr_f["relaciones_entre_empresas"]
+        relaciones = self._ctr_find(self.RELACIONES_FORM, {f"answers.{fr['contratista_id']}": dueno_id,
+                                                           f"answers.{fr['cliente_id']}": cliente_id})
+        if not any(self.sync_conexion(str(r["_id"]), "Cliente") for r in relaciones):
+            return super()._doc_decidido(documento_id, dueno_id, cliente_id)
+        self._sync_en_fondo((self.sync_decision_documento, (documento_id,), {}),
+                            (self.sync_recalcular, (dueno_id, cliente_id), {}))
 
     def comment_documento(self, documento_id, texto):
         out = super().comment_documento(documento_id, texto)
@@ -1280,7 +1286,8 @@ class SyncContratosMixin(ColaSyncMixin):
         if not isinstance(p.get("lote"), list):
             out, dueno_id, cliente_id = self._sync_guardar_documento(yo, relacion_id, p)
             if out["accion"] != "no_existia":
-                yo._doc_recalcular(dueno_id, {cliente_id})
+                # En segundo plano: con muchos contratos, quien lo manda no espera la respuesta.
+                self._sync_en_fondo((self.sync_recalcular, (dueno_id, cliente_id), {}))
             self._sync_revisar_con_ia(yo, [out["documento"]] if out.get("revision_ia") else [])
             return out
         res, recalcular, con_ia = {}, None, []
