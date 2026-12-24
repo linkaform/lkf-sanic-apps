@@ -518,6 +518,10 @@ class CumplimientoMixin:
         existentes = self._ctr_find(self.CUMPLIMIENTO_FORM, {f"answers.{fcu['contrato_id']}": str(contrato_id)})
         filas = self._cum_con_anteriores(lambda anio: self._cum_filas_contrato(rec, cache, anio), existentes)
         res = self._cum_sincronizar(filas, existentes, str(a.get(fc["cliente_id"]) or ""), cache)
+        propia = str((self.ctr_empresa_propia() or {}).get("_id") or "")
+        if res.get("creadas") and propia and propia == str(a.get(fc["contratista_id"]) or ""):
+            # Un cliente de esta misma cuenta me pide algo nuevo: se le comparte lo que ya tengo.
+            self._sync_en_fondo((self.sync_compartir_relacion, (str(a.get(fc["relacion_id"]) or ""),), {}))
 
         # % del contrato (los tres anillos) y estatus.
         rows = self._ctr_find(self.CUMPLIMIENTO_FORM, {f"answers.{fcu['contrato_id']}": str(contrato_id)})
