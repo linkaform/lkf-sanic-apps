@@ -2824,6 +2824,19 @@ async def post_notificar_incumplimientos(request: Request):
     return json({"data": response}, status=200)
 
 
+@accesos_bp.post("/relaciones/get_equivalencias")
+async def post_get_equivalencias(request: Request):
+    response = await asyncio.to_thread(service.get_equivalencias, _ocr_payload(request).get("relacion_id"))
+    return json({"data": response}, status=200)
+
+
+@accesos_bp.post("/relaciones/save_equivalencias")
+async def post_save_equivalencias(request: Request):
+    p = _ocr_payload(request)
+    response = await asyncio.to_thread(service.save_equivalencias, p.get("relacion_id"), p.get("filas"))
+    return json({"data": response}, status=200)
+
+
 @accesos_bp.post("/relaciones/update_relacion")
 async def post_update_relacion(request: Request):
     p = _ocr_payload(request)
@@ -3228,6 +3241,13 @@ async def post_list_documentos_empleado(request: Request):
 @accesos_bp.post("/empleados/get_qr_empleado")
 async def post_get_qr_empleado(request: Request):
     response = service.get_qr_empleado(_ocr_payload(request).get("empleado_id"))
+    return json({"data": response}, status=200)
+
+
+@accesos_bp.post("/empleados/notificar_empleados")
+async def post_notificar_empleados(request: Request):
+    p = _ocr_payload(request)
+    response = await asyncio.to_thread(service.notificar_empleados, p.get("empleado_ids"), p.get("tipo") or "documentos")
     return json({"data": response}, status=200)
 
 
