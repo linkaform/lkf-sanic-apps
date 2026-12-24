@@ -120,7 +120,13 @@ class EquivalenciasMixin:
             return pedidos[mio]
         canon = self._eqv_canon(mio, mapa)
         nivel = label(NIVELES, a.get(f["dueno_tipo"])) or "Empresa"
-        return next((p for p in pedidos.values() if p["nivel"] == nivel and self._eqv_canon(p["id"], mapa) == canon), None)
+        periodo = periodicidad_de(a.get(f["periodo_clave"]))
+        return next((p for p in pedidos.values() if p["nivel"] == nivel and p["periodicidad"] in (UNICA, periodo)
+                     and self._eqv_canon(p["id"], mapa) == canon), None)
+
+    def _eqv_excluidos(self, a):
+        """Clientes a los que el dueño se lo quitó a mano: no se les vuelve a compartir solo."""
+        return set(str(a.get(self.ctr_f["documentos_de_cumplimiento"]["no_compartir_con"]) or "").split(",")) - {""}
 
     def _eqv_clientes(self, a):
         """{cliente_id: nombre} de los clientes que piden este documento mío. Un
@@ -134,6 +140,8 @@ class EquivalenciasMixin:
         out = {}
         for r in relaciones:
             ra = r.get("answers") or {}
+            if str(ra.get(fr["cliente_id"])) in self._eqv_excluidos(a):
+                continue
             if self._eqv_para(a, self._eqv_pedidos(r["_id"]), mapa) and self._sync_sujetos_en_contrato(str(r["_id"]))(a):
                 out[str(ra.get(fr["cliente_id"]))] = ra.get(fr["cliente"]) or ""
         return out
@@ -179,7 +187,8 @@ class EquivalenciasMixin:
         out = []
         for d in self._eqv_mis_documentos(dueno_id) if pedidos else []:
             a = dict(d.get("answers") or {})
-            if any(str(x.get(f["compartido_con_id"]) or "") == cliente_id for x in a.get(f["compartido_con"]) or []):
+            if cliente_id in self._eqv_excluidos(a) | {
+                    str(x.get(f["compartido_con_id"]) or "") for x in a.get(f["compartido_con"]) or []}:
                 continue
             if self._eqv_para(a, pedidos, mapa) and en_contrato(a):
                 self._eqv_compartir_en(a, cliente_id, ra.get(fr["cliente"]) or "")
@@ -189,8 +198,9 @@ class EquivalenciasMixin:
 
     def _eqv_answers_para(self, relacion_id):
         """fn(answers) -> lo que se le manda a ese cliente: con su requerimiento, y sin
-        con quién más lo compartí ni qué decidieron los demás."""
-        f, fr = self.ctr_f["documentos_de_cumplimiento"], self.ctr_f["relaciones_entre_empresas"]
+        nada de los demás (con quién lo compartí, qué decidieron o comentaron, sus contratos)."""
+        f, fr, fc = (self.ctr_f[k] for k in ("documentos_de_cumplimiento", "relaciones_entre_empresas", "contratos_de_servicio"))
+        contratos = {str(c["_id"]) for c in self._ctr_find(self.CONTRATOS_FORM, {f"answers.{fc['relacion_id']}": str(relacion_id)})}
         ra = (self._ctr_get(self.RELACIONES_FORM, str(relacion_id)) or {}).get("answers") or {}
         cliente_id = str(ra.get(fr["cliente_id"]) or "")
         pedidos, mapa = self._eqv_pedidos(relacion_id), self._eqv_mapa(self._eqv_relaciones(ra.get(fr["contratista_id"])))
@@ -200,6 +210,12 @@ class EquivalenciasMixin:
             for grupo, campo in (("compartido_con", "compartido_con_id"), ("aprobaciones", "aprobacion_cliente_id")):
                 if a.get(f[grupo]):
                     a[f[grupo]] = [x for x in a[f[grupo]] if str(x.get(f[campo]) or "") == cliente_id]
+            a[f["contratos"]] = [x for x in a.get(f["contratos"]) or [] if str(x.get(f["contratos_id"]) or "") in contratos]
+            a[f["comentarios"]] = self._doc_comentarios_para(a, cliente_id)
+            a[f["versiones"]] = [{k: v for k, v in x.items() if k not in (f["version_estatus"], f["version_motivo_rechazo"])}
+                                 for x in a.get(f["versiones"]) or []]
+            a[f["estatus"]] = opt(self._doc_estatus(a))
+            a.pop(f["no_compartir_con"], None)
             req = self._eqv_para(a, pedidos, mapa)
             if req:
                 a[f["requerimiento_id"]], a[f["requerimiento"]] = req["id"], req["nombre"]
@@ -290,15 +306,18 @@ class EquivalenciasMixin:
                 self._eqv_error(f"{o['nombre']} no cubre {p['nombre']}: debe ser del mismo nivel y periodo.")
             nuevas[rid] = o
         mapa = {**otras, **{rid: o["id"] for rid, o in nuevas.items()}}
-        # Un documento le llega a cada cliente con un solo requerimiento.
-        por_canon = {}
-        for p in pedidos.values():
-            canon = self._eqv_canon(p["id"], mapa)
-            if canon == p["id"] and p["id"] in mapa:
-                self._eqv_error(f"{p['nombre']} queda equivalente a sí mismo por lo que elegiste en otro cliente.")
-            if canon in por_canon:
-                self._eqv_error(f"{por_canon[canon]} y {p['nombre']} no pueden cubrirse con el mismo requerimiento.")
-            por_canon[canon] = p["nombre"]
+        # Un documento le llega a cada cliente con un solo requerimiento. Lo elegido aquí
+        # puede juntar dos de otro cliente, así que se revisan todos.
+        for r in relaciones:
+            otro = "" if str(r["_id"]) == str(rec["_id"]) else f" de {r['answers'].get(fr['cliente']) or 'otro cliente'}"
+            por_canon = {}
+            for p in (pedidos if not otro else self._eqv_pedidos(r["_id"])).values():
+                canon = self._eqv_canon(p["id"], mapa)
+                if canon == p["id"] and p["id"] in mapa:
+                    self._eqv_error(f"{p['nombre']}{otro} queda equivalente a sí mismo por lo que elegiste en otro cliente.")
+                if canon in por_canon:
+                    self._eqv_error(f"{por_canon[canon]} y {p['nombre']}{otro} no pueden cubrirse con el mismo requerimiento.")
+                por_canon[canon] = p["nombre"]
         a = dict(a)
         a[fr["equivalencias"]] = [{fr["eqv_requerimiento_id"]: rid, fr["eqv_requerimiento"]: pedidos[rid]["nombre"],
                                    fr["eqv_mio_id"]: o["id"], fr["eqv_mio"]: o["nombre"]} for rid, o in nuevas.items()]
@@ -321,7 +340,7 @@ class EquivalenciasMixin:
                 if (x or {}).get("id") == (y or {}).get("id"):
                     continue
                 # El que ya no cubre nada se queda compartido: allá sale sin requerimiento suyo.
-                if cliente_id in compartido or (y and en_contrato(a)):
+                if cliente_id in compartido or (y and en_contrato(a) and cliente_id not in self._eqv_excluidos(a)):
                     self._eqv_compartir_en(a, cliente_id, cliente)
                     mandar.setdefault(rid, []).append(str(d["_id"]))
                     cambio = True

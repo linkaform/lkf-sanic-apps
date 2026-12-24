@@ -275,6 +275,14 @@ class DocumentosMixin:
             return "Aceptado"
         return "Por revisar"
 
+    def _doc_comentarios_para(self, a, empresa_id):
+        """El hilo que ve esa empresa: el dueño ve todo; un cliente no ve lo que escribió otro."""
+        f = self.ctr_f["documentos_de_cumplimiento"]
+        todos = a.get(f["comentarios"]) or []
+        if not empresa_id or empresa_id == str(a.get(f["dueno_empresa_id"]) or ""):
+            return todos
+        return [c for c in todos if str(c.get(f["comentario_cliente_id"]) or empresa_id) == empresa_id]
+
     # -------------------------------------------------------------- salida
 
     def doc_out(self, rec, mi_empresa=None):
@@ -329,7 +337,7 @@ class DocumentosMixin:
                 **({"motivo_rechazo": v[f["version_motivo_rechazo"]]} if v.get(f["version_motivo_rechazo"]) else {}),
             } for i, v in enumerate(a.get(f["versiones"]) or [])],
             "comentarios": [{"autor": c.get(f["comentario_autor"]) or "", "fecha": c.get(f["comentario_fecha"]) or "",
-                             "texto": c.get(f["comentario_texto"]) or ""} for c in a.get(f["comentarios"]) or []],
+                             "texto": c.get(f["comentario_texto"]) or ""} for c in self._doc_comentarios_para(a, mi_empresa)],
             "aprobaciones": [{
                 "cliente": {"id": str(x.get(f["aprobacion_cliente_id"]) or ""), "nombre": x.get(f["aprobacion_cliente"]) or ""},
                 "decision": label(DECISIONES, x.get(f["aprobacion_decision"])) or "Pendiente",
@@ -586,6 +594,7 @@ class DocumentosMixin:
             ajenos = [i for i in pedidos if i not in clientes]
             if ajenos:
                 self._doc_error("Solo puedes compartir con tus clientes activos.", 403)
+            a[f["no_compartir_con"]] = ",".join(i for i in clientes if i not in pedidos)
             clientes = {i: clientes[i] for i in pedidos}
         a[f["compartido_con"]] = [{f["compartido_con_id"]: i, f["compartido_con_nombre"]: n} for i, n in clientes.items()]
         a[f["aprobaciones"]] = [{f["aprobacion_cliente_id"]: i, f["aprobacion_cliente"]: n,
@@ -669,6 +678,8 @@ class DocumentosMixin:
         a[f["aprobaciones"]] = [previas.get(i) or {f["aprobacion_cliente_id"]: i, f["aprobacion_cliente"]: n,
                                                    f["aprobacion_decision"]: opt("Pendiente")}
                                 for i, n in nuevos.items()]
+        # Que las equivalencias no se lo vuelvan a compartir a quien se lo quitó.
+        a[f["no_compartir_con"]] = ",".join(sorted((self._eqv_excluidos(a) | set(antes)) - set(nuevos)))
         estatus = self._doc_estatus(a)
         a[f["estatus"]] = opt(estatus)
         versiones = list(a.get(f["versiones"]) or [])
@@ -706,11 +717,13 @@ class DocumentosMixin:
             self._doc_error("El comentario está vacío.")
         if len(texto) > MAX_COMENTARIO:
             self._doc_error(f"El comentario pasa de {MAX_COMENTARIO} caracteres.")
-        rec = self._doc_visible(documento_id, self.ctr_empresa_activa_id())
+        mi_empresa = self.ctr_empresa_activa_id()
+        rec = self._doc_visible(documento_id, mi_empresa)
         f = self.ctr_f["documentos_de_cumplimiento"]
         a = dict(rec.get("answers") or {})
         a[f["comentarios"]] = list(a.get(f["comentarios"]) or []) + [{
             f["comentario_autor"]: self._ctr_autor(), f["comentario_fecha"]: self._doc_ahora(),
-            f["comentario_texto"]: texto}]
+            f["comentario_texto"]: texto,
+            **({f["comentario_cliente_id"]: mi_empresa} if mi_empresa != str(a.get(f["dueno_empresa_id"]) or "") else {})}]
         self._ctr_patch(self.DOCUMENTOS_FORM, str(documento_id), a, "comment_documento")
         return self.get_documento(documento_id)

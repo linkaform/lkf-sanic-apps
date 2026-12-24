@@ -100,9 +100,10 @@ MAX_COMENTARIO = 2000
 MAX_COMENTARIOS = 500
 
 
-def _juntar_comentarios(f, mios, llegan):
+def _juntar_comentarios(f, mios, llegan, cliente_id=None):
     """Hilo de comentarios de las dos cuentas, sin repetir y en orden. De lo que
-    llega solo se toman autor, fecha y texto, recortados."""
+    llega solo se toman autor, fecha y texto, recortados. `cliente_id`: quién los
+    manda, para no reenviárselos a otro cliente."""
     def limpio(c):
         topes = (("comentario_autor", 200), ("comentario_fecha", 40), ("comentario_texto", MAX_COMENTARIO))
         return {f[k]: str(c.get(f[k]) or "")[:n] for k, n in topes}
@@ -118,7 +119,7 @@ def _juntar_comentarios(f, mios, llegan):
             break
         if clave(c) not in vistos:
             vistos.add(clave(c))
-            out.append(c)
+            out.append({**c, f["comentario_cliente_id"]: cliente_id} if cliente_id else c)
     return out
 
 
@@ -713,7 +714,7 @@ class SyncContratosMixin(ColaSyncMixin):
         hechos, fallo = [], None
         for con, cliente_id in self._sync_conexiones_doc(a) if solo is None else [(solo, "")]:
             try:
-                answers = a if borrado is not None else self._eqv_answers_para(self._sync_relacion_de(con))(a)
+                answers = {} if borrado is not None else self._eqv_answers_para(self._sync_relacion_de(con))(a)
                 payload = {"documento_id": str(documento_id), "answers": answers, "borrar": borrado is not None}
                 hechos.append({"cliente": cliente_id, "res": self.sync_llamar(con, "documento", payload)})
             except SyncError as e:  # los demás clientes no esperan al que no responde
@@ -1409,7 +1410,7 @@ class SyncContratosMixin(ColaSyncMixin):
             nueva[f["aprobacion_motivo"]] = str(nueva[f["aprobacion_motivo"]])[:MAX_COMENTARIO]
         a[f["aprobaciones"]] = [x for x in a.get(f["aprobaciones"]) or []
                                 if str(x.get(f["aprobacion_cliente_id"]) or "") != cliente_id] + [nueva]
-        a[f["comentarios"]] = _juntar_comentarios(f, a.get(f["comentarios"]), p.get("comentarios"))
+        a[f["comentarios"]] = _juntar_comentarios(f, a.get(f["comentarios"]), p.get("comentarios"), cliente_id)
         estatus = yo._doc_estatus(a)
         a[f["estatus"]] = _opt(estatus)
         if versiones:
@@ -1449,7 +1450,7 @@ class SyncContratosMixin(ColaSyncMixin):
         for documento_id, a in mios.items():
             d = alla.get(documento_id)
             versiones, suyas = len(a.get(f["versiones"]) or []), int((d or {}).get("versiones") or 0)
-            aqui = _huellas_comentarios(f, a.get(f["comentarios"]))
+            aqui = _huellas_comentarios(f, yo._doc_comentarios_para(a, cliente_id))
             suyos = (d or {}).get("comentarios") or []
             # Un hilo lleno ya no recibe comentarios: no se insiste cada día.
             le_faltan = len(suyos) < MAX_COMENTARIOS and set(aqui) - set(suyos)
