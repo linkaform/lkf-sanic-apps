@@ -208,6 +208,8 @@ class QrTemporalMixin:
         except Exception as e:  # noqa: BLE001
             print(f"[caseta] no se pudo pedir la llave del QR: {e}", flush=True)
             pedido["error"] = e
+            if getattr(e, "status", None) in (401, 403):  # nos quitó el acceso: su llave ya no vale
+                self._qr_llaves().delete_one({"_id": str(con["_id"])})
 
     # ----------------------------------------------------------------- caseta
 
