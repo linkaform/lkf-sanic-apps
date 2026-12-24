@@ -300,7 +300,7 @@ class DocumentosMixin:
                 a[f["versiones"]] = versiones[:-1] + [ultima]
             self._ctr_patch(self.DOCUMENTOS_FORM, str(documento_id), a, "aprobar_documento_ia")
         if decision != "Pendiente":
-            self._doc_recalcular(empresa_id, {cliente_id})
+            self._doc_decidido(str(documento_id), empresa_id, cliente_id)
         return decision
 
     def _doc_estatus(self, a):
@@ -755,8 +755,12 @@ class DocumentosMixin:
                 ultima.pop(f["version_motivo_rechazo"], None)
             a[f["versiones"]] = versiones[:-1] + [self._doc_decidio(ultima, "Persona")]
         self._ctr_patch(self.DOCUMENTOS_FORM, str(documento_id), a, "review_documento")
-        self._doc_recalcular(str(a.get(f["dueno_empresa_id"]) or ""), {mi_empresa})
+        self._doc_decidido(str(documento_id), str(a.get(f["dueno_empresa_id"]) or ""), mi_empresa)
         return self.get_documento(documento_id)
+
+    def _doc_decidido(self, documento_id, dueno_id, cliente_id):
+        """Después de aprobar o rechazar. contratistas_sync avisa a la cuenta del contratista."""
+        self._doc_recalcular(dueno_id, {cliente_id})
 
     def update_compartido_documento(self, documento_id, compartido_con):
         """MX-02: el dueño cambia con qué clientes comparte (y quién aprueba)."""
