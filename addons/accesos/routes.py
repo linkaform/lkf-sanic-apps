@@ -2747,6 +2747,12 @@ async def post_conexiones(request: Request, op: str):
     return json({"data": response}, status=200)
 
 
+@accesos_bp.after_server_start
+async def retomar_cola_sync(app, *_):
+    """Lo que quedó sin mandar a otra cuenta antes de un reinicio (contratistas_sync_cola.py)."""
+    service.sync_vigilar_cola()
+
+
 @accesos_bp.post("/sync/<op>")
 async def post_sync(request: Request, op: str):
     """Llamadas de la cuenta del cliente o del contratista (script sync_sdk.py).
