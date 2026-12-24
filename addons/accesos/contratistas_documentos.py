@@ -288,8 +288,9 @@ class DocumentosMixin:
         viejos no dicen de quién son, así que se quedan solo con los clientes que ya los veían."""
         f = self.ctr_f["documentos_de_cumplimiento"]
         previos = [str(x.get(f["compartido_con_id"]) or "") for x in a.get(f["compartido_con"]) or []]
-        if previos and set(quedan) != set(previos):
-            a[f["comentarios"]] = [c if c.get(f["comentario_cliente_id"]) else {**c, f["comentario_cliente_id"]: ",".join(previos)}
+        if set(quedan) != set(previos):
+            quienes = ",".join(previos) or str(a.get(f["dueno_empresa_id"]) or "")  # nadie lo veía: solo el dueño
+            a[f["comentarios"]] = [c if c.get(f["comentario_cliente_id"]) else {**c, f["comentario_cliente_id"]: quienes}
                                    for c in a.get(f["comentarios"]) or []]
 
     def _doc_contratos_con(self, contratista_id, cliente_id):
