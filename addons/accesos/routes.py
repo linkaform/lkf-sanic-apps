@@ -2824,6 +2824,19 @@ async def post_notificar_incumplimientos(request: Request):
     return json({"data": response}, status=200)
 
 
+@accesos_bp.post("/relaciones/get_equivalencias")
+async def post_get_equivalencias(request: Request):
+    response = await asyncio.to_thread(service.get_equivalencias, _ocr_payload(request).get("relacion_id"))
+    return json({"data": response}, status=200)
+
+
+@accesos_bp.post("/relaciones/save_equivalencias")
+async def post_save_equivalencias(request: Request):
+    p = _ocr_payload(request)
+    response = await asyncio.to_thread(service.save_equivalencias, p.get("relacion_id"), p.get("filas"))
+    return json({"data": response}, status=200)
+
+
 @accesos_bp.post("/relaciones/update_relacion")
 async def post_update_relacion(request: Request):
     p = _ocr_payload(request)

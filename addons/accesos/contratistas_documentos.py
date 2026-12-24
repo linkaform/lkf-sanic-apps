@@ -527,6 +527,9 @@ class DocumentosMixin:
             a.update(self._doc_datos_in(d))
             if d.get("nombre"):
                 a[f["nombre"]] = str(d["nombre"]).strip()
+            if not a.get(f["compartido_con"]):  # nadie lo pedía cuando se subió
+                for cliente_id, cliente in self._eqv_clientes(a).items():
+                    self._eqv_compartir_en(a, cliente_id, cliente)
             a[f["estatus"]] = opt(self._doc_estatus(a))
             self._ctr_patch(self.DOCUMENTOS_FORM, str(rec["_id"]), a, "reemplazar_documento")
             clientes = {str(x.get(f["compartido_con_id"])) for x in a.get(f["compartido_con"]) or []}
@@ -575,8 +578,10 @@ class DocumentosMixin:
             if nombre_req is None:
                 self._doc_error("El requerimiento no existe.", 404)
             a.update({f["requerimiento_id"]: req_id, f["requerimiento"]: nombre_req})
-        clientes = self._doc_clientes(mi_empresa)
-        if d.get("compartido_con") is not None:
+        if d.get("compartido_con") is None:
+            clientes = self._eqv_clientes(a)  # solo los que piden este documento
+        else:
+            clientes = self._doc_clientes(mi_empresa)
             pedidos = [str(i) for i in d["compartido_con"]]
             ajenos = [i for i in pedidos if i not in clientes]
             if ajenos:

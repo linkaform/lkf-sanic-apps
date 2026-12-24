@@ -163,6 +163,16 @@ class CumplimientoMixin:
 
     # ------------------------------------------------------------ estado
 
+    def _cum_mismo_requerimiento(self, req_doc, fila, cache):
+        """El del documento es el que se pide, o el contratista dijo que son equivalentes."""
+        if req_doc == fila["requerimiento"]["id"]:
+            return True
+        key = f"eqv:{fila['sujeto']['empresa']['id']}"
+        if key not in cache:
+            cache[key] = self._eqv_mapa(self._eqv_relaciones(fila["sujeto"]["empresa"]["id"]))
+        mapa = cache[key]
+        return bool(mapa and req_doc) and self._eqv_canon(req_doc, mapa) == self._eqv_canon(fila["requerimiento"]["id"], mapa)
+
     def _cum_estado(self, fila, cliente_id, cache):
         """Estado calculado y documento que lo cubre (regla de la spec)."""
         hoy = self._ctr_hoy().isoformat()
@@ -174,7 +184,7 @@ class CumplimientoMixin:
         doc = None
         for d in self._cum_documentos(suj["empresa"]["id"], cache):
             a = d.get("answers") or {}
-            if str(a.get(f["requerimiento_id"]) or "") != fila["requerimiento"]["id"]:
+            if not self._cum_mismo_requerimiento(str(a.get(f["requerimiento_id"]) or ""), fila, cache):
                 continue
             if suj["tipo"] == "Persona" and str(a.get(f["dueno_empleado_id"]) or "") != suj["empleado"]["id"]:
                 continue

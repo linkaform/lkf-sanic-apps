@@ -547,6 +547,8 @@ class SyncContratosMixin(ColaSyncMixin):
         con = self.sync_conexion(a.get(fc["relacion_id"]), "Contratista")
         if not con:
             return None
+        # Lo que ya subí de esta gente y este cliente pide va en la misma llamada.
+        self._sync_seguro(self.sync_yo()._eqv_compartir_relacion, a.get(fc["relacion_id"]))
         emp = self.Employee
         ef = emp.employee_fields
         renglones = a.get(fc["empleados"]) or []
@@ -597,13 +599,14 @@ class SyncContratosMixin(ColaSyncMixin):
         detiene a los demás. Si la otra cuenta no responde, lanza SyncError."""
         partes = [(i, False) for i in ids] + [(i, True) for i in borrar]
         bien = 0
+        para = self._eqv_answers_para(self._sync_relacion_de(con)) if ids else None
         for n in range(0, len(partes), LOTE_DOCUMENTOS):
             lote = []
             for documento_id, quitar in partes[n:n + LOTE_DOCUMENTOS]:
                 rec = None if quitar else self._ctr_get(self.DOCUMENTOS_FORM, documento_id)
                 if quitar or rec:
                     lote.append({"documento_id": documento_id, "borrar": quitar,
-                                 "answers": (rec or {}).get("answers") or {}})
+                                 "answers": para(rec.get("answers")) if rec else {}})
             if not lote:
                 continue
             res = (self.sync_llamar(con, "documento", {"lote": lote}) or {}).get("lote") or {}
@@ -613,6 +616,33 @@ class SyncContratosMixin(ColaSyncMixin):
                 else:
                     bien += 1
         return bien
+
+    def _sync_relacion_de(self, con):
+        return str((con.get("answers") or {}).get(self.ctr_f["conexiones_entre_cuentas"]["relacion_id"]) or "")
+
+    def sync_mandar_documentos(self, por_relacion):
+        """Contratista: manda en segundo plano esos documentos ({relacion_id: [ids]}) a su cliente."""
+        self._sync_en_fondo(*[(self.sync_documentos_relacion, (rid, ",".join(ids[n:n + LOTE_DOCUMENTOS])), {})
+                              for rid, ids in por_relacion.items() for n in range(0, len(ids), LOTE_DOCUMENTOS)])
+
+    def sync_documentos_relacion(self, relacion_id, ids):
+        """Contratista: manda esos documentos (ids separados por coma) a ese cliente."""
+        con = self.sync_conexion(relacion_id, "Contratista")
+        ids = [i for i in str(ids).split(",") if i]
+        if not con or not ids:
+            return None
+        if (self.sync_llamar(con, "ping", {}) or {}).get("lote"):
+            return self._sync_documentos_en_lote(con, ids)
+        for documento_id in ids:
+            self.sync_documento(documento_id, solo=con)
+        return len(ids)
+
+    def sync_compartir_relacion(self, relacion_id):
+        """Contratista: el cliente pide algo nuevo; le comparte lo que ya tengo de eso."""
+        ids = self.sync_yo()._eqv_compartir_relacion(relacion_id)
+        if ids:
+            self.sync_mandar_documentos({relacion_id: ids})
+        return ids
 
     @staticmethod
     def _sync_le_falta(versiones, suyas):
@@ -682,8 +712,9 @@ class SyncContratosMixin(ColaSyncMixin):
             a = rec.get("answers") or {}
         hechos, fallo = [], None
         for con, cliente_id in self._sync_conexiones_doc(a) if solo is None else [(solo, "")]:
-            payload = {"documento_id": str(documento_id), "answers": a, "borrar": borrado is not None}
             try:
+                answers = a if borrado is not None else self._eqv_answers_para(self._sync_relacion_de(con))(a)
+                payload = {"documento_id": str(documento_id), "answers": answers, "borrar": borrado is not None}
                 hechos.append({"cliente": cliente_id, "res": self.sync_llamar(con, "documento", payload)})
             except SyncError as e:  # los demás clientes no esperan al que no responde
                 fallo = e if fallo is None or _es_rechazo(fallo) else fallo
@@ -971,7 +1002,8 @@ class SyncContratosMixin(ColaSyncMixin):
 
     def _sync_in_ping(self, yo, relacion_id, p):
         # qr_llave: con ella el cliente comprueba el QR de mis empleados (contratistas_qr.py).
-        return {"cuenta": yo.sync_mi_cuenta(), "relacion_id": relacion_id, "qr_llave": yo.qr_llave_publica()}
+        return {"cuenta": yo.sync_mi_cuenta(), "relacion_id": relacion_id, "qr_llave": yo.qr_llave_publica(),
+                "lote": True}
 
     def _sync_in_contrato(self, yo, relacion_id, p):
         fc = self.ctr_f["contratos_de_servicio"]
@@ -1010,6 +1042,7 @@ class SyncContratosMixin(ColaSyncMixin):
         ea[fe["es_propia"]] = _opt("No")
         remoto.upsert(yo.EMPRESAS_FORM, e["id"], ea, "sync_empresa_cliente")
         ra[fr["contratista_id"]], ra[fr["contratista"]] = contratista_id, contratista
+        ra[fr["equivalencias"]] = prev.get(fr["equivalencias"]) or []  # las define esta cuenta
         remoto.upsert(yo.RELACIONES_FORM, relacion_id, ra, "sync_relacion")
         ca[fc["contratista_id"]], ca[fc["contratista"]] = contratista_id, contratista
         ca[fc["relacion"]] = f"{ca.get(fc['cliente'])} → {contratista}"
@@ -1055,6 +1088,8 @@ class SyncContratosMixin(ColaSyncMixin):
                 escritas += 1
         sobran = [i for i in actuales if i not in llegan]
         remoto.borrar(sobran)
+        if llegan - set(actuales):
+            self._sync_en_fondo((self.sync_compartir_relacion, (relacion_id,), {}))
         campos = p.get("campos") or {}
         nuevos = {fc[k]: campos.get(k) for k in self._SYNC_CAMPOS_CONTRATO if k in campos}
         if any(aa.get(k) != v for k, v in nuevos.items()):
@@ -1323,11 +1358,20 @@ class SyncContratosMixin(ColaSyncMixin):
         mia = next((a for a in ea.get(f["aprobaciones"]) or []
                     if str(a.get(f["aprobacion_cliente_id"]) or "") == cliente_id), None)
         version_nueva = len(x.get(f["versiones"]) or []) > len(ea.get(f["versiones"]) or [])
-        pendiente = not mia or version_nueva
+        # Una aprobación vale para el requerimiento con que se revisó.
+        otro_requerimiento = bool(ea) and str(x.get(f["requerimiento_id"]) or "") != str(ea.get(f["requerimiento_id"]) or "")
+        pendiente = not mia or version_nueva or otro_requerimiento
         if pendiente:
             mia = {f["aprobacion_cliente_id"]: cliente_id, f["aprobacion_cliente"]: cliente,
                    f["aprobacion_decision"]: _opt("Pendiente")}
         x[f["aprobaciones"]] = [mia]
+        # El estatus de cada versión es el de aquí: el de allá puede ser la decisión de otro cliente.
+        aqui = ea.get(f["versiones"]) or []
+        propios = (f["version_estatus"], f["version_motivo_rechazo"])
+        x[f["versiones"]] = [{**{k: y for k, y in v.items() if k not in propios},
+                              **({k: aqui[n][k] for k in propios if aqui[n].get(k)} if n < len(aqui)
+                                 else {f["version_estatus"]: _opt("Por revisar")})}
+                             for n, v in enumerate(x.get(f["versiones"]) or [])]
         # Comentarios: se juntan los de las dos cuentas (sin repetir).
         x[f["comentarios"]] = _juntar_comentarios(f, ea.get(f["comentarios"]), x.get(f["comentarios"]))
         x[f["estatus"]] = _opt(yo._doc_estatus(x))
