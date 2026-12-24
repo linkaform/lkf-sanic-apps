@@ -17,6 +17,7 @@ Decisiones de Paco (2026-12-14, demo United Brands):
   autorizar la entrada con un motivo, bajo su responsabilidad. Veto,
   suspensión, empleado desactivado y contrato no vigente siempre bloquean. La
   autorización queda como comentario en la Bitácora de accesos.
+- 2612-1868: el cliente puede pedir que el QR sea reciente (contratistas_qr.py).
 
 Se evalúa en la cuenta donde está la caseta (la del cliente). La entrada y la
 salida quedan en la Bitácora de accesos con `codigo_qr` = id del empleado, así
@@ -24,25 +25,14 @@ que `do_out` y el último movimiento funcionan igual que con un pase.
 """
 from .contratistas_contratos import CLASES_EQUIPO, _fecha, _int, label, opt
 from .contratistas_cumplimiento import ESTADOS, ESTADOS_MANUALES, NO_PENDIENTE
+from .contratistas_qr import QrTemporalMixin, id_de_qr
 
 TIPO_PASE_EMPLEADO = "Contratista"
-# El QR del empleado lleva este prefijo para que la caseta no lo confunda con un pase.
-QR_PREFIJO_EMPLEADO = "EMP:"
 # Tope del motivo con que el guardia autoriza la entrada (va a la bitácora).
 MOTIVO_MAX = 500
 
 
-def qr_empleado(empleado_id):
-    return f"{QR_PREFIJO_EMPLEADO}{empleado_id}"
-
-
-def id_de_qr(qr):
-    """Id del empleado a partir del QR (con o sin prefijo, por si se teclea a mano)."""
-    qr = str(qr or "").strip()
-    return qr[len(QR_PREFIJO_EMPLEADO):] if qr.upper().startswith(QR_PREFIJO_EMPLEADO) else qr
-
-
-class AccesoContratistasMixin:
+class AccesoContratistasMixin(QrTemporalMixin):
     """Se mezcla en Accesos: usa los helpers de Contratos, Cumplimiento,
     Empleados y Sanciones, y `_do_access` / `do_out` de la caseta."""
 
@@ -218,13 +208,15 @@ class AccesoContratistasMixin:
 
     def buscar_qr_caseta(self, qr):
         """Para la caseta: si el QR es de un empleado, su evaluación y si toca entrada o salida."""
-        qr = id_de_qr(qr)
+        leido, qr = qr, id_de_qr(qr)
         if not self._acc_empleado(qr):
             return {"es_empleado": False}
         moves = self.get_list_last_user_move(str(qr), limit=5) or []
         dentro = bool(moves) and moves[0].get("status_visita") == "entrada"
         out = {"es_empleado": True, "tipo_movimiento": "Salida" if dentro else "Entrada",
                **self.empleado_puede_entrar(qr)}
+        if not dentro:  # para salir no importa si el QR ya venció
+            out = self._qr_evaluar(out, leido)
         # 2612-1869: lo que muestra la caseta junto al estatus, como con los visitantes.
         out["ultimos_accesos"] = self._acc_ultimos_accesos(moves)
         out["documentos"] = self._acc_documentos_caseta(qr) if out.get("es_contratista") else []
@@ -261,8 +253,8 @@ class AccesoContratistasMixin:
         o si solo faltan documentos y el guardia la autoriza con un motivo."""
         if not location or not area:
             self._acc_error("Se requiere la ubicación y el área de la caseta.")
-        qr = id_de_qr(qr)
-        ev = self.empleado_puede_entrar(qr)
+        leido, qr = qr, id_de_qr(qr)
+        ev = self._qr_evaluar(self.empleado_puede_entrar(qr), leido)
         data = {}
         if not ev["permitido"]:
             if not autorizar:

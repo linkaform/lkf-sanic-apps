@@ -970,7 +970,8 @@ class SyncContratosMixin(ColaSyncMixin):
         return rec
 
     def _sync_in_ping(self, yo, relacion_id, p):
-        return {"cuenta": yo.sync_mi_cuenta(), "relacion_id": relacion_id}
+        # qr_llave: con ella el cliente comprueba el QR de mis empleados (contratistas_qr.py).
+        return {"cuenta": yo.sync_mi_cuenta(), "relacion_id": relacion_id, "qr_llave": yo.qr_llave_publica()}
 
     def _sync_in_contrato(self, yo, relacion_id, p):
         fc = self.ctr_f["contratos_de_servicio"]
