@@ -15,6 +15,7 @@ los lectores que escriben como teclado.
 """
 import base64
 import hashlib
+import threading
 import time
 
 from .contratistas_contratos import opt
@@ -25,8 +26,11 @@ ADELANTO_MAX = 300  # segundos que puede ir adelantado el reloj de la otra cuent
 RELEER_LLAVE = 3600  # si la firma no pasa, la llave se vuelve a pedir una vez por hora
 VIDA_LLAVE = 24 * 3600  # y aunque pase, cada día
 GRACIA_LLAVE = 3 * VIDA_LLAVE  # lo más que se usa si la otra cuenta no responde
+ESPERA_LLAVE = 25  # segundos que espera la caseta por una llave que no tiene
+REINTENTO_LLAVE = 120  # si falló, no se vuelve a pedir antes
 COLECCION_LLAVES = "sync_llaves"
 
+_CANDADO = threading.Lock()
 _B36 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 
@@ -50,6 +54,8 @@ def id_de_qr(qr):
 def _llave_privada(apikey):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+    if not apikey:  # si no, cualquiera podría firmar con una llave conocida
+        raise ValueError("La cuenta no tiene APIKEY: no se puede firmar el QR.")
     return Ed25519PrivateKey.from_private_bytes(hashlib.sha256(f"clave10-qr:{apikey}".encode()).digest())
 
 
@@ -155,29 +161,53 @@ class QrTemporalMixin:
         """¿Lo firmó quien debe? La cuenta del contratista si está conectada (ahí no vale la
         firma de esta), o esta cuenta si el contratista trabaja dentro de ella. La llave
         guardada se vuelve a pedir cada día, o si la firma no pasa (allá pudo cambiar la
-        APIKEY). Lanza SyncError si no la pudo pedir y no hay una guardada."""
+        APIKEY). Lanza excepción si no la pudo pedir y no hay una guardada."""
         con = self._qr_conexion_de(empleado_id)
         if not con:
             return firma_valida(qr, self.qr_llave_publica())
-        clave, ahora = str(con["_id"]), time.time()
+        clave = str(con["_id"])
         guardada = self._qr_llaves().find_one({"_id": clave}) or {}
-        edad = ahora - (guardada.get("leida") or 0)
+        edad = time.time() - (guardada.get("leida") or 0)
         pasa = bool(guardada.get("llave")) and firma_valida(qr, guardada["llave"])
         if (con.get("answers") or {}).get(self.ctr_f["conexiones_entre_cuentas"]["estado"]) == opt("Suspendida"):
             return pasa  # suspendida: no se le habla a la otra cuenta, pero tampoco firma esta
         if edad < (VIDA_LLAVE if pasa else RELEER_LLAVE):
             return pasa
+        if pasa and edad < GRACIA_LLAVE:  # la fila de la caseta no espera: se renueva aparte
+            self._qr_pedir_llave(con)
+            return True
+        error = self._qr_pedir_llave(con, esperar=ESPERA_LLAVE)
+        nueva = self._qr_llaves().find_one({"_id": clave}) or {}
+        if nueva.get("leida") != guardada.get("leida"):
+            return firma_valida(qr, nueva["llave"])
+        if guardada.get("llave") and edad < GRACIA_LLAVE:
+            return pasa
+        raise error or RuntimeError("la otra cuenta no respondió a tiempo")
+
+    def _qr_pedir_llave(self, con, esperar=0):
+        """Pide la llave en un hilo, uno por conexión, y la guarda aunque ya nadie la
+        espere: la otra cuenta puede tardar minutos y Sanic corta a los 60 s. Regresa el
+        error si terminó mal; el mismo durante unos minutos, para no insistir por cada QR."""
+        clave = str(con["_id"])
+        with _CANDADO:
+            p = self.__dict__.setdefault("_qr_pedidos", {}).get(clave)
+            if not p or (not p["hilo"].is_alive() and time.time() - p["cuando"] > REINTENTO_LLAVE):
+                p = {"cuando": time.time(), "error": None}
+                p["hilo"] = threading.Thread(target=self._qr_guardar_llave, args=(con, p), daemon=True)
+                self.__dict__["_qr_pedidos"][clave] = p
+                p["hilo"].start()
+        p["hilo"].join(esperar)
+        return p["error"]
+
+    def _qr_guardar_llave(self, con, pedido):
         try:
             llave = (self.sync_llamar(con, "ping", {}) or {}).get("qr_llave")
+            if not llave:
+                raise RuntimeError("la cuenta del contratista tiene una versión que no firma sus QR")
+            self._qr_llaves().replace_one({"_id": str(con["_id"])}, {"llave": llave, "leida": time.time()}, upsert=True)
         except Exception as e:  # noqa: BLE001
-            # La otra cuenta no responde: vale lo que ya se sabía, por unos días.
-            if guardada.get("llave") and edad < GRACIA_LLAVE and getattr(e, "status", None) not in (401, 403):
-                return pasa
-            raise
-        if not llave:
-            return False
-        self._qr_llaves().replace_one({"_id": clave}, {"llave": llave, "leida": ahora}, upsert=True)
-        return firma_valida(qr, llave)
+            print(f"[caseta] no se pudo pedir la llave del QR: {e}", flush=True)
+            pedido["error"] = e
 
     # ----------------------------------------------------------------- caseta
 
