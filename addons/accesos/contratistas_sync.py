@@ -148,11 +148,21 @@ class SyncError(Exception):
 ESPERAS_REINTENTO = (5, 30, 120)
 
 
+# LinkaForm, cuando alguien más está escribiendo ese registro (dos clientes que
+# deciden a la vez): se libera en segundos.
+OCUPADO = "Another request is using the form answer record"
+
+
 def _reintentable(e):
-    """Solo se reintenta lo pasajero: la otra cuenta no respondió o respondió
-    con 5xx. Un 4xx (la otra cuenta lo rechazó) o un error de aquí no cambia
-    por volver a intentarlo."""
-    return isinstance(e, SyncError) and (e.red or (e.status or 0) >= 500)
+    """Solo se reintenta lo pasajero: la otra cuenta no respondió o respondió con
+    5xx, o el registro estaba ocupado. Un 4xx (la otra cuenta lo rechazó) o un error
+    de aquí no cambia por volver a intentarlo."""
+    return (isinstance(e, SyncError) and (e.red or (e.status or 0) >= 500)) or OCUPADO in str(e)
+
+
+def _detalle(res):
+    """Para el mensaje: solo dice cuando el registro estaba ocupado (_reintentable)."""
+    return f": {OCUPADO}" if OCUPADO in str(res) else ""
 
 
 def _es_rechazo(e):
@@ -270,17 +280,17 @@ class SyncRemoto:
         if res.get("status_code") in (200, 201, 202):
             return "creado"
         if (res.get("json") or {}).get("code") != ID_NO_UNICO:
-            raise SyncError(f"No se pudo crear {record_id} en la cuenta {self.account_id}", res)
+            raise SyncError(f"No se pudo crear {record_id} en la cuenta {self.account_id}{_detalle(res)}", res)
         res = self.api.patch_record(data=self._metadata(form_id, answers, accion), record_id=record_id)
         if res.get("status_code") not in (200, 201, 202):
-            raise SyncError(f"No se pudo actualizar {record_id} en la cuenta {self.account_id}", res)
+            raise SyncError(f"No se pudo actualizar {record_id} en la cuenta {self.account_id}{_detalle(res)}", res)
         return "actualizado"
 
     def reemplazar(self, form_id, record_id, answers, accion="sync"):
         """PATCH de un registro que ya existe aquí (`answers` va completo)."""
         res = self.api.patch_record(data=self._metadata(form_id, answers, accion), record_id=str(record_id))
         if res.get("status_code") not in (200, 201, 202):
-            raise SyncError(f"No se pudo actualizar {record_id} en la cuenta {self.account_id}", res)
+            raise SyncError(f"No se pudo actualizar {record_id} en la cuenta {self.account_id}{_detalle(res)}", res)
 
     def borrar(self, record_ids):
         ids = [str(i) for i in record_ids]
@@ -479,7 +489,7 @@ class SyncContratosMixin(ColaSyncMixin):
             return self.sync_cumplimiento_a_contratista(contrato_id)
         except Exception as e:  # noqa: BLE001
             print(f"[sync] cumplimiento de {contrato_id} no se pudo mandar: {e}")
-            return {"error": str(e)[:300]}
+            return {"error": str(e)[:300], **({} if _es_rechazo(e) else {"pasajero": True})}
 
     def sync_cumplimiento_a_contratista(self, contrato_id):
         """Manda las filas de cumplimiento del contrato, su estatus y sus %."""
@@ -1238,12 +1248,23 @@ class SyncContratosMixin(ColaSyncMixin):
         for rel in self._ctr_find(self.RELACIONES_FORM, {f"answers.{fr['contratista_id']}": dueno_id,
                                                          f"answers.{fr['cliente_id']}": cliente_id}):
             relacion_id = str(rel["_id"])
-            for c in self._ctr_find(self.CONTRATOS_FORM, {f"answers.{fc['relacion_id']}": relacion_id}):
+            contratos = self._ctr_find(self.CONTRATOS_FORM, {f"answers.{fc['relacion_id']}": relacion_id})
+            for c in contratos:
                 self._sync_en_fondo((self.sync_recalcular_contrato, (str(c["_id"]),), {}))
-            self._sync_en_fondo((self.sync_recalcular_relacion, (relacion_id,), {}))
+            if not contratos:
+                self._sync_en_fondo((self.sync_recalcular_relacion, (relacion_id,), {}))
 
     def sync_recalcular_contrato(self, contrato_id):
-        self.sync_yo().recalcular_contrato(contrato_id)
+        """Al terminar pide el % de la relación, que cuenta las filas de sus contratos. Si
+        el contratista no respondió, el paso falla y la cola lo repite."""
+        res = self.sync_yo().recalcular_contrato(contrato_id) or {}
+        a = (self._ctr_get(self.CONTRATOS_FORM, contrato_id) or {}).get("answers") or {}
+        relacion_id = a.get(self.ctr_f["contratos_de_servicio"]["relacion_id"])
+        if relacion_id:
+            self._sync_en_fondo((self.sync_recalcular_relacion, (str(relacion_id),), {}))
+        mandado = res.get("sync")
+        if isinstance(mandado, dict) and mandado.get("pasajero"):
+            raise RuntimeError(f"No se pudo mandar el cumplimiento: {mandado.get('error')}")
 
     def sync_recalcular_relacion(self, relacion_id):
         self.sync_yo().recalcular_relacion(relacion_id)
