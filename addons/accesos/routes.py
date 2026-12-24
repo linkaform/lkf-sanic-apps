@@ -3413,6 +3413,18 @@ async def post_probar_revision_ia(request: Request):
     return json({"data": response}, status=200)
 
 
+@accesos_bp.post("/configuracion/get_vigencia_qr")
+async def post_get_vigencia_qr(request: Request):
+    response = await asyncio.to_thread(service.get_vigencia_qr)
+    return json({"data": response}, status=200)
+
+
+@accesos_bp.post("/configuracion/set_vigencia_qr")
+async def post_set_vigencia_qr(request: Request):
+    response = await asyncio.to_thread(service.set_vigencia_qr, _ocr_payload(request).get("horas"))
+    return json({"data": response}, status=200)
+
+
 @accesos_bp.post("/configuracion/set_umbral_ia")
 async def post_set_umbral_ia(request: Request):
     response = await asyncio.to_thread(service.set_umbral_ia, _ocr_payload(request).get("umbral"))

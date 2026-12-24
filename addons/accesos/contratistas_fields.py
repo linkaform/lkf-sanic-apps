@@ -62,6 +62,7 @@ CONTRATISTAS_FIELDS = {
         'cuenta_id': '2a1aa134af3e917fc932234c',
         'repse_ingreso': '6892be8d93ddb876acf472be',
         'ia_umbral_aprobacion': '02163ce3b0971b7265e9ef80',
+        'qr_vigencia_horas': '4cad28b1729d827eeadbd7e2',
     },
     'relaciones_entre_empresas': {
         'folio': '8a8c1c5e87def69561bb8b06',
