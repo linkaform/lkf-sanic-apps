@@ -37,6 +37,8 @@ ESTATUS_DOC = ["Por revisar", "Aceptado", "Rechazado", "Vencido"]
 DECISIONES = ["Pendiente", "Aprobado", "Rechazado"]
 # Lo último que aprobó ese cliente, mientras la versión nueva no se aprueba (_doc_previa).
 PREVIA = ("aprobacion_previa_version", "aprobacion_previa_vence")
+# Para qué se aprobó: si algo de esto cambia, la aprobación ya no vale.
+DESTINO = ("requerimiento_id", "dueno_tipo", "dueno_empleado_id", "dueno_equipo_id", "periodo_clave")
 ORIGENES = ["Carga", "Carga masiva", "Sesión"]
 # En `compartido_con_requerimiento_id`: el cliente lo tiene, pero no cubre nada que él pida.
 SIN_REQUERIMIENTO = "ninguno"
@@ -610,6 +612,10 @@ class DocumentosMixin:
             return {f[k]: v for k, v in previa.items() if v}
         return {f[k]: aprobacion[f[k]] for k in PREVIA if aprobacion.get(f[k])}
 
+    def _doc_cambio_destino(self, antes, ahora):
+        f = self.ctr_f["documentos_de_cumplimiento"]
+        return any(str(antes.get(f[k]) or "") != str(ahora.get(f[k]) or "") for k in DESTINO)
+
     def _doc_mismo_destino(self, a, d):
         """Una versión nueva no cambia de requerimiento ni de periodo: si no, el
         documento sale de la fila que cubría y la deja sin archivo."""
@@ -637,7 +643,8 @@ class DocumentosMixin:
 
         if d.get("reemplaza_id"):
             rec = self._doc_visible(str(d["reemplaza_id"]), mi_empresa)
-            a = dict(rec.get("answers") or {})
+            antes = rec.get("answers") or {}
+            a = dict(antes)
             if str(a.get(f["dueno_empresa_id"]) or "") != mi_empresa:
                 self._doc_error("Solo el dueño del documento puede reemplazarlo.", 403)
             self._doc_mismo_destino(a, d)
@@ -656,6 +663,9 @@ class DocumentosMixin:
             for k in ("vigencia_inicio", "vigencia_fin", "lectura_ia"):
                 a.pop(f[k], None)
             a.update(self._doc_datos_in(d))
+            if self._doc_cambio_destino(antes, a):  # le pusieron un periodo que no se aprobó
+                a[f["aprobaciones"]] = [{k: v for k, v in x.items() if k not in [f[p] for p in PREVIA]}
+                                        for x in a[f["aprobaciones"]]]
             if d.get("nombre"):
                 a[f["nombre"]] = str(d["nombre"]).strip()
             if not a.get(f["compartido_con"]):  # nadie lo pedía cuando se subió

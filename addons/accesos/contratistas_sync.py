@@ -1391,7 +1391,8 @@ class SyncContratosMixin(ColaSyncMixin):
             if not existente:
                 return {"documento": documento_id, "accion": "no_existia"}, dueno_id, cliente_id
             decididas = [x for x in ea.get(f["aprobaciones"]) or []
-                         if label(DECISIONES, x.get(f["aprobacion_decision"])) in ("Aprobado", "Rechazado")]
+                         if label(DECISIONES, x.get(f["aprobacion_decision"])) in ("Aprobado", "Rechazado")
+                         or x.get(f["aprobacion_previa_version"])]
             if decididas:
                 self._ctr_error("El cliente ya revisó este documento: no se puede borrar.", 409)
             yo.sync_yo_remoto().borrar([documento_id])
@@ -1429,12 +1430,12 @@ class SyncContratosMixin(ColaSyncMixin):
         mia = next((a for a in ea.get(f["aprobaciones"]) or []
                     if str(a.get(f["aprobacion_cliente_id"]) or "") == cliente_id), None)
         version_nueva = len(x.get(f["versiones"]) or []) > len(ea.get(f["versiones"]) or [])
-        # Una aprobación vale para el requerimiento con que se revisó.
-        otro_requerimiento = bool(ea) and str(x.get(f["requerimiento_id"]) or "") != str(ea.get(f["requerimiento_id"]) or "")
-        pendiente = not mia or version_nueva or otro_requerimiento
+        # Una aprobación vale para el requerimiento, el dueño y el periodo con que se revisó.
+        otro_destino = bool(ea) and yo._doc_cambio_destino(ea, x)
+        pendiente = not mia or version_nueva or otro_destino
         if pendiente:
             # Lo que aquí ya se había aprobado sigue contando mientras se revisa la nueva.
-            previa = yo._doc_previa(mia, ea) if mia and version_nueva and not otro_requerimiento else {}
+            previa = yo._doc_previa(mia, ea) if mia and version_nueva and not otro_destino else {}
             mia = {f["aprobacion_cliente_id"]: cliente_id, f["aprobacion_cliente"]: cliente,
                    f["aprobacion_decision"]: _opt("Pendiente"), **previa}
         x[f["aprobaciones"]] = [mia]

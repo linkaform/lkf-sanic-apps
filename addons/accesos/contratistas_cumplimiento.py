@@ -199,33 +199,33 @@ class CumplimientoMixin:
             # MX-02: solo cubre al cliente con quien se compartió.
             if cliente_id not in {str(x.get(f["compartido_con_id"]) or "") for x in a.get(f["compartido_con"]) or []}:
                 continue
-            estado, cubre = self._cum_estado_documento(a, cliente_id, p, hoy)
+            estado, aprobado = self._cum_estado_documento(a, cliente_id, p, hoy)
             nuevo = nuevo or (estado, d)
-            if cubre:
+            if aprobado == "vigente":
                 return ("En ceros" if estado == "En ceros" else "Cumplido"), nuevo[1]
-            if estado == "Vencido":
+            if aprobado == "vencido":  # lo último que aprobó ya venció: uno más viejo no lo revive
                 break
         return nuevo or (("Por subir" if p["vence"] < hoy else "En plazo"), None)
 
     def _cum_estado_documento(self, a, cliente_id, periodo, hoy):
-        """(estado del documento para ese cliente, si cubre el requerimiento). Sin
-        aprobar también cubre cuando una versión anterior suya sigue aprobada y vigente."""
+        """(estado del documento para ese cliente, cómo está lo que aprobó: "vigente",
+        "vencido" o None). Sin aprobar cuenta la versión anterior que sí aprobó."""
         f = self.ctr_f["documentos_de_cumplimiento"]
         # Lo de un año anterior se juzga al cierre de ese año: que el documento
         # venza después no deja pendiente lo que ya se cumplió.
         corte = min(hoy, f"{periodo['fin'][:4]}-12-31")
 
-        def vigente(vence):
-            return not vence or str(vence)[:10] >= corte
+        def vigencia(vence):
+            return "vigente" if not vence or str(vence)[:10] >= corte else "vencido"
 
         apr = next((x for x in a.get(f["aprobaciones"]) or []
                     if str(x.get(f["aprobacion_cliente_id"]) or "") == cliente_id), {})
         decision = label(DECISIONES, apr.get(f["aprobacion_decision"]))
         if decision == "Aprobado":
-            if not vigente(a.get(f["vigencia_fin"])):
-                return "Vencido", False
-            return ("En ceros" if a.get(f["en_ceros"]) == opt("Sí") else "Cumplido"), True
-        previa = bool(apr.get(f["aprobacion_previa_version"])) and vigente(apr.get(f["aprobacion_previa_vence"]))
+            if vigencia(a.get(f["vigencia_fin"])) == "vencido":
+                return "Vencido", "vencido"
+            return ("En ceros" if a.get(f["en_ceros"]) == opt("Sí") else "Cumplido"), "vigente"
+        previa = vigencia(apr.get(f["aprobacion_previa_vence"])) if apr.get(f["aprobacion_previa_version"]) else None
         return ("Rechazado" if decision == "Rechazado" else "Por revisar"), previa
 
     # ------------------------------------------------------ filas deseadas
