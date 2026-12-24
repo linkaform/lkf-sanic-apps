@@ -132,6 +132,8 @@ class QrTemporalMixin:
         if horas:
             a[self.ctr_f["empresas"]["qr_vigencia_horas"]] = horas
         self._ctr_patch(self.EMPRESAS_FORM, str(propia["_id"]), a, "set_vigencia_qr")
+        if horas:
+            self._qr_pedir_llaves()
         return {"horas": horas}
 
     # ----------------------------------------------------------------- llaves
@@ -183,6 +185,16 @@ class QrTemporalMixin:
         if guardada.get("llave") and edad < GRACIA_LLAVE:
             return pasa
         raise error or RuntimeError("la otra cuenta no respondió a tiempo")
+
+    def _qr_pedir_llaves(self):
+        """Al prender la vigencia: pide de una vez la llave de cada contratista conectado,
+        para que no falle el primer QR que lea la caseta."""
+        if not getattr(self, "CONEXIONES_FORM", None):
+            return
+        fx = self.ctr_f["conexiones_entre_cuentas"]
+        for con in self._ctr_find(self.CONEXIONES_FORM, {f"answers.{fx['rol_local']}": opt("Cliente"),
+                                                         f"answers.{fx['estado']}": opt("Aceptada")}):
+            self._qr_pedir_llave(con)
 
     def _qr_pedir_llave(self, con, esperar=0):
         """Pide la llave en un hilo, uno por conexión, y la guarda aunque ya nadie la
