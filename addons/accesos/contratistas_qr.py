@@ -22,6 +22,7 @@ QR_PREFIJO_EMPLEADO = "EMP:"
 VIGENCIA_QR_MAX = 720  # horas (30 días)
 ADELANTO_MAX = 300  # segundos que puede ir adelantado el reloj de la otra cuenta
 RELEER_LLAVE = 3600  # si la firma no pasa, la llave se vuelve a pedir una vez por hora
+VIDA_LLAVE = 24 * 3600  # y aunque pase, cada día
 COLECCION_LLAVES = "sync_llaves"
 
 _B36 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -148,23 +149,25 @@ class QrTemporalMixin:
                                                     f"answers.{fr['contratista_id']}": duena}, one=True)
         return self.sync_conexion(str(rel["_id"]), "Cliente") if rel else None
 
-    def _qr_firma_de_mi_contratista(self, qr, empleado_id):
-        """¿Lo firmó la cuenta del contratista? La llave guardada se vuelve a pedir si no
-        pasa (allá pudo cambiar la APIKEY). Lanza SyncError si no la pudo pedir y no hay una."""
+    def _qr_firma_valida(self, qr, empleado_id):
+        """¿Lo firmó quien debe? La cuenta del contratista si está conectada (ahí no vale la
+        firma de esta), o esta cuenta si el contratista trabaja dentro de ella. La llave
+        guardada se vuelve a pedir cada día, o si la firma no pasa (allá pudo cambiar la
+        APIKEY). Lanza SyncError si no la pudo pedir y no hay una guardada."""
         con = self._qr_conexion_de(empleado_id)
         if not con:
-            return False
+            return firma_valida(qr, self.qr_llave_publica())
         clave, ahora = str(con["_id"]), time.time()
         guardada = self._qr_llaves().find_one({"_id": clave}) or {}
-        if guardada.get("llave") and firma_valida(qr, guardada["llave"]):
-            return True
-        if ahora - (guardada.get("leida") or 0) < RELEER_LLAVE:
-            return False
+        edad = ahora - (guardada.get("leida") or 0)
+        pasa = bool(guardada.get("llave")) and firma_valida(qr, guardada["llave"])
+        if edad < (VIDA_LLAVE if pasa else RELEER_LLAVE):
+            return pasa
         try:
             llave = (self.sync_llamar(con, "ping", {}) or {}).get("qr_llave")
         except Exception:  # noqa: BLE001
             if guardada.get("llave"):  # la otra cuenta no responde: vale lo que ya se sabía
-                return False
+                return pasa
             raise
         if not llave:
             return False
@@ -183,7 +186,7 @@ class QrTemporalMixin:
             return "Este código QR es fijo y aquí ya no se acepta: hay que mostrar uno generado hoy."
         edad = time.time() - momento
         try:
-            valida = firma_valida(qr, self.qr_llave_publica()) or self._qr_firma_de_mi_contratista(qr, empleado_id)
+            valida = self._qr_firma_valida(qr, empleado_id)
         except Exception as e:  # noqa: BLE001
             print(f"[caseta] no se pudo comprobar el QR del empleado {empleado_id}: {e}", flush=True)
             return "No se pudo comprobar el código QR con la cuenta del contratista. Intenta de nuevo."
