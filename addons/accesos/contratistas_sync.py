@@ -154,6 +154,18 @@ def _reintentable(e):
     return isinstance(e, SyncError) and (e.red or (e.status or 0) >= 500)
 
 
+def _es_rechazo(e):
+    """La otra cuenta contestó que no (4xx de su Sanic): insistir no lo cambia. El
+    runner de LinkaForm responde 400 cada vez que el script truena, también si allá
+    Sanic está apagado; el status de Sanic viene en el cuerpo (raise_for_error)."""
+    if not isinstance(e, SyncError) or not isinstance(e.res, dict):
+        return False
+    err = e.res.get("error") or e.res.get("exception")
+    exc = err.get("exception", err) if isinstance(err, dict) else None
+    status = exc.get("status_code") if isinstance(exc, dict) else None
+    return str(status).isdigit() and 400 <= int(status) < 500 and int(status) not in (408, 429)
+
+
 def _sin_servicio(e):
     """La otra cuenta no está (red, timeout o gateway): el cuadre diario se corta.
     Un 500 puede ser el rechazo de un solo documento y no corta."""
@@ -421,19 +433,21 @@ class SyncContratosMixin(ColaSyncMixin):
         if time.monotonic() > self.__dict__.get("_sync_yo_vence", float("inf")):
             self.__dict__.pop("_sync_yo_remoto", None)
             self.__dict__.pop("_sync_yo", None)
-        if "_sync_yo_remoto" not in self.__dict__:
+        remoto = self.__dict__.get("_sync_yo_remoto")
+        if remoto is None:
             c = self.settings.config
-            self.__dict__["_sync_yo_remoto"] = SyncRemoto(self.settings, c.get("USERNAME"), c.get("APIKEY"))
+            remoto = self.__dict__["_sync_yo_remoto"] = SyncRemoto(self.settings, c.get("USERNAME"), c.get("APIKEY"))
             self.__dict__["_sync_yo_vence"] = time.monotonic() + VIDA_SESION
-        return self.__dict__["_sync_yo_remoto"]
+        return remoto
 
     def sync_yo(self):
         """Este servicio escribiendo como la cuenta: para correr aquí la lógica de
         contratos y documentos que pidió la otra cuenta."""
         remoto = self.sync_yo_remoto()  # primero: si su sesión venció, quita también este servicio
-        if "_sync_yo" not in self.__dict__:
-            self.__dict__["_sync_yo"] = type(self)(remoto.settings)
-        return self.__dict__["_sync_yo"]
+        yo = self.__dict__.get("_sync_yo")
+        if yo is None:
+            yo = self.__dict__["_sync_yo"] = type(self)(remoto.settings)
+        return yo
 
     # --------------------------------------------------- lado que pide (salida)
 
@@ -666,10 +680,15 @@ class SyncContratosMixin(ColaSyncMixin):
             if not rec:
                 return []
             a = rec.get("answers") or {}
-        hechos = []
+        hechos, fallo = [], None
         for con, cliente_id in self._sync_conexiones_doc(a) if solo is None else [(solo, "")]:
             payload = {"documento_id": str(documento_id), "answers": a, "borrar": borrado is not None}
-            hechos.append({"cliente": cliente_id, "res": self.sync_llamar(con, "documento", payload)})
+            try:
+                hechos.append({"cliente": cliente_id, "res": self.sync_llamar(con, "documento", payload)})
+            except SyncError as e:  # los demás clientes no esperan al que no responde
+                fallo = e if fallo is None or _es_rechazo(fallo) else fallo
+        if fallo:
+            raise fallo
         return hechos
 
     def sync_decision_documento(self, documento_id, con=None):
@@ -815,7 +834,7 @@ class SyncContratosMixin(ColaSyncMixin):
                     continue
                 fin = " (sin más reintentos)" if n > 1 else ""
                 print(f"[sync] {fn.__name__}{args} no se pudo mandar{fin}: {e}")
-                return {"error": str(e)[:300], **({"pasajero": True} if _reintentable(e) else {})}
+                return {"error": str(e)[:300], **({} if _es_rechazo(e) else {"pasajero": True})}
 
     def _sync_en_fondo(self, *pasos):
         """Corre los pasos (fn, args, kw) en un hilo, en orden y uno a la vez
@@ -1156,11 +1175,7 @@ class SyncContratosMixin(ColaSyncMixin):
     def sync_recalcular(self, dueno_id, cliente_id):
         """Cliente: recalcula los contratos con ese contratista, escribiendo como la
         cuenta (corre en la cola, sin el usuario de una petición)."""
-        try:
-            self.sync_yo()._doc_recalcular(dueno_id, {cliente_id})
-        except Exception as e:  # noqa: BLE001
-            # red=True: la cola lo vuelve a intentar.
-            raise SyncError(f"No se pudo recalcular el cumplimiento de {dueno_id}: {e}", red=True)
+        self.sync_yo()._doc_recalcular(dueno_id, {cliente_id})
 
     def _sync_documentos_que_tengo(self, yo, dueno_id, ids):
         """Cliente: {id: versiones, o "borrado"} de los documentos de ese contratista
@@ -1212,8 +1227,9 @@ class SyncContratosMixin(ColaSyncMixin):
             out, dueno_id, cliente_id = self._sync_guardar_documento(yo, relacion_id, p)
             if out["accion"] != "no_existia":
                 yo._doc_recalcular(dueno_id, {cliente_id})
-            return self._sync_revisar_con_ia(yo, out)
-        res, recalcular = {}, None
+            self._sync_revisar_con_ia(yo, [out["documento"]] if out.get("revision_ia") else [])
+            return out
+        res, recalcular, con_ia = {}, None, []
         for x in p["lote"][:LOTE_DOCUMENTOS * 5]:
             x = x if isinstance(x, dict) else {}
             documento_id = str(x.get("documento_id") or "")
@@ -1224,19 +1240,24 @@ class SyncContratosMixin(ColaSyncMixin):
                 continue
             if out["accion"] != "no_existia":
                 recalcular = (dueno_id, cliente_id)
-            res[documento_id] = self._sync_revisar_con_ia(yo, out)
+            res[documento_id] = out
+            if out.get("revision_ia"):
+                con_ia.append(documento_id)
+        self._sync_revisar_con_ia(yo, con_ia)
         if recalcular:
             self._sync_en_fondo((self.sync_recalcular, recalcular, {}))
         return {"lote": res}
 
-    def _sync_revisar_con_ia(self, yo, out):
-        if out.get("revision_ia"):
-            # 2612-1867: el cliente relee el archivo con su IA en su propio
-            # hilo (no frena la sync ni toma la fila mientras lee) y, si
-            # aprueba, la decisión regresa al contratista.
-            threading.Thread(target=yo._sync_seguro, args=(yo.aprobar_documento_ia_y_avisar, out["documento"]),
-                             daemon=True).start()
-        return out
+    def _sync_revisar_con_ia(self, yo, documentos):
+        """2612-1867: el cliente relee cada archivo con su IA en un hilo aparte (no
+        frena la sync ni toma la fila mientras lee), uno tras otro. Si decide, la
+        decisión regresa al contratista."""
+        def leer():
+            for documento_id in documentos:
+                yo._sync_seguro(yo.aprobar_documento_ia_y_avisar, documento_id)
+
+        if documentos:
+            threading.Thread(target=leer, daemon=True).start()
 
     def _sync_guardar_documento(self, yo, relacion_id, p):
         """(resultado, dueño, cliente), sin recalcular."""
@@ -1429,8 +1450,10 @@ class SyncContratosMixin(ColaSyncMixin):
         for c in self._ctr_find(self.CONTRATOS_FORM, {f"answers.{fc['relacion_id']}": relacion_id}):
             a = c.get("answers") or {}
             ids["Persona"] |= {str(x.get(fc["empleado_id"]) or "") for x in a.get(fc["empleados"]) or []}
-            ids["Equipo"] |= {str(x.get(fc["equipo_id"]) or "") for x in a.get(fc["equipos"]) or []}
-            ids["Equipo"] |= {str(x.get(fc["activo_id"]) or "") for x in a.get(fc["activos"]) or []}
+            tipos = {str(x.get(fc["equipo_id"]) or "") for x in a.get(fc["equipos"]) or []}
+            # El cliente omite los activos de un tipo que su contrato ya no pide.
+            ids["Equipo"] |= tipos | {str(x.get(fc["activo_id"]) or "") for x in a.get(fc["activos"]) or []
+                                      if str(x.get(fc["activo_equipo_id"]) or "") in tipos}
 
         def aceptado(a):
             tipo = label(AMBITOS_DOC, a.get(f["dueno_tipo"]))

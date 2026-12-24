@@ -16,12 +16,16 @@ import time
 import uuid
 from datetime import datetime, timedelta
 
+from .candado_procesos import CandadoProcesos
+
 COLECCION = "sync_pendientes"
 # Pasos que se guardan: solo reciben ids (y las respuestas de un documento borrado).
 PASOS = ("sync_personal_a_cliente", "sync_documento", "sync_decision_documento", "sync_recalcular")
+_VUELTA = CandadoProcesos("sync_cola")  # un solo worker da la vuelta
+
 CADA = 600  # segundos entre vueltas de sync_retomar
 ESPERA_MAX = timedelta(hours=6)
-VIVE = timedelta(days=7)  # después se descarta: ya lo cubre la corrida diaria
+VIVE = timedelta(days=30)  # después se descarta y queda en el log
 MAX_FALLOS_POR_VUELTA = 3  # cada uno puede tardar 180 s
 
 
@@ -50,10 +54,11 @@ class ColaSyncMixin:
             return None
         return clave
 
-    def _cola_correr(self, clave, reintentos=False):
-        """Corre un paso guardado (con la fila tomada). True si falló por algo
-        pasajero y quedó guardado para después."""
-        p = self._cola().find_one({"_id": clave})
+    def _cola_correr(self, clave, reintentos=False, si_toca=False):
+        """Corre un paso guardado (con la fila tomada). Solo se borra si se mandó o la
+        otra cuenta lo rechazó; True si falló por otra cosa y quedó para después.
+        `si_toca`: nada si otro hilo ya lo intentó y lo dejó para más tarde."""
+        p = self._cola().find_one({"_id": clave, **({"proximo": {"$lte": datetime.utcnow()}} if si_toca else {})})
         if not p:  # otro hilo ya lo mandó, con este mismo cambio incluido
             return False
         res = self._sync_seguro(getattr(self, p["paso"]), *p["args"], reintentos=reintentos, **(p.get("kw") or {}))
@@ -75,15 +80,21 @@ class ColaSyncMixin:
         """Manda lo que quedó en la cola y ya toca. Regresa cuántos pasos corrió."""
         from .contratistas_sync import PAUSA_CUADRE, _SYNC_FILA
 
-        if not getattr(self, "CONEXIONES_FORM", None):
+        if not getattr(self, "CONEXIONES_FORM", None) or not _VUELTA.acquire(blocking=False):
             return 0
+        try:
+            return self._cola_vuelta(_SYNC_FILA, PAUSA_CUADRE)
+        finally:
+            _VUELTA.release()
+
+    def _cola_vuelta(self, fila, pausa):
         listos = [p["_id"] for p in self._cola().find({"proximo": {"$lte": datetime.utcnow()}}, {"_id": 1})
                   .sort([("intentos", 1), ("creado", 1)])]
         corridos = fallos = 0
         for clave in listos:
-            time.sleep(PAUSA_CUADRE)
-            with _SYNC_FILA:
-                fallos += self._cola_correr(clave)
+            time.sleep(pausa)
+            with fila:
+                fallos += self._cola_correr(clave, si_toca=True)
             corridos += 1
             if fallos >= MAX_FALLOS_POR_VUELTA:
                 break

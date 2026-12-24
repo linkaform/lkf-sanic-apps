@@ -528,6 +528,9 @@ class CumplimientoMixin:
             fc["cumplimiento_empleados_pct"]: porcentaje([est(r) for r in rows if tipo(r) == "Persona"]),
             fc["cumplimiento_periodicos_pct"]: porcentaje([est(r) for r in rows if not unico(r)]),
         }
+        # Calcular toma segundos y el PATCH reemplaza el registro completo: se relee
+        # para no quitar a quien ligaron mientras tanto.
+        a = (self._ctr_get(self.CONTRATOS_FORM, contrato_id) or rec).get("answers") or {}
         antes = label(ESTATUS, a.get(fc["estatus"]))
         a2 = con_pct(a, nuevos)
         despues = self.ctr_calcular_estatus(a2, str(contrato_id))
@@ -565,6 +568,7 @@ class CumplimientoMixin:
         pct = porcentaje([label(ESTADOS_MANUALES, (r.get("answers") or {}).get(fcu["estado_manual"]))
                           or label(ESTADOS, (r.get("answers") or {}).get(fcu["estado"])) or "En plazo"
                           for r in self.cum_filas_que_cuentan(rows)])
+        a = (self._ctr_get(self.RELACIONES_FORM, relacion_id) or rel).get("answers") or {}  # igual que el contrato
         if a.get(fr["cumplimiento_pct"]) != pct:
             self._ctr_patch(self.RELACIONES_FORM, str(relacion_id), con_pct(a, {fr["cumplimiento_pct"]: pct}),
                             "motor_cumplimiento")
