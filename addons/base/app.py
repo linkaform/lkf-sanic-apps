@@ -397,7 +397,13 @@ class Base(base.LKF_Base):
             except Exception as e:
                 self.LKFException(f'Error al crear la base de datos {db_name}: Exception: {str(e)}')
         except Exception as e:
-            self.LKFException(f'Error inesperado al acceder a la base de datos {db_name}: Exception: {str(e)}')
+            config = self.settings.config
+            ambiente = config.get('COUCH_ENV')
+            servidor = config.get('COUCH_HOST' if ambiente == 'prod' else 'COUCH_DEV_HOST')
+            self.LKFException(
+                f'Error inesperado al acceder a la base de datos {db_name}: {type(e).__name__} {e} '
+                f'(CouchDB {ambiente} en {servidor}, LinkaForm {config.get("HOST")})'
+            )
 
         return db
 
