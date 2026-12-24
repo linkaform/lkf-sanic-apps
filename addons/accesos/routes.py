@@ -630,7 +630,9 @@ async def post_bitacora_incidencias_hook(request: Request):
 @accesos_bp.get("/get_stats")
 async def get_get_stats(request: Request):
     area = request.args.get("area", "")
-    location = request.args.get("location", "")
+    # Con varias ubicaciones elegidas llega repetido: hay que contar todas.
+    location = request.args.getlist("location") or [""]
+    location = location[0] if len(location) == 1 else location
     page = request.args.get("page", "")
     records = service.get_page_stats(booth_area=area, location=location, page=page)
     return json({"data": records}, status=200)

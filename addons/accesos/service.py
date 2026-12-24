@@ -11369,6 +11369,8 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Invi
         timezone = pytz.timezone('America/Mexico_City')
         today = datetime.now(timezone).strftime("%Y-%m-%d")        
         res={}
+        if isinstance(location, list):
+            location = {"$in": location}
 
         if page == 'Turnos':
             #Visitas dentro, Gafetes pendientes y Vehiculos estacionados
