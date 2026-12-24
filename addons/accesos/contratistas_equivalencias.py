@@ -158,7 +158,8 @@ class EquivalenciasMixin:
         """Agrega el cliente a las respuestas del documento, con el requerimiento suyo que
         cubre (`req`); si ya estaba, su decisión regresa a Pendiente."""
         f = self.ctr_f["documentos_de_cumplimiento"]
-        self._doc_sellar_comentarios(a, [cliente_id])
+        previos = [str(x.get(f["compartido_con_id"]) or "") for x in a.get(f["compartido_con"]) or []]
+        self._doc_sellar_comentarios(a, [*previos, cliente_id])
         nuevo = {f["compartido_con_id"]: cliente_id, f["compartido_con_nombre"]: cliente}
         if req and req["id"] != str(a.get(f["requerimiento_id"]) or ""):
             nuevo.update({f["compartido_con_requerimiento_id"]: req["id"], f["compartido_con_requerimiento"]: req["nombre"]})
