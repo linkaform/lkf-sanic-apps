@@ -21,6 +21,7 @@ from .candado_procesos import CandadoProcesos
 COLECCION = "sync_pendientes"
 # Pasos que se guardan: solo reciben ids (y las respuestas de un documento borrado).
 PASOS = ("sync_personal_a_cliente", "sync_documento", "sync_decision_documento", "sync_recalcular",
+         "sync_recalcular_contrato", "sync_recalcular_relacion",
          "sync_compartir_relacion", "sync_documentos_relacion")
 _VUELTA = CandadoProcesos("sync_cola")  # un solo worker da la vuelta
 

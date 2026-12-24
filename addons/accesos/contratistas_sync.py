@@ -935,11 +935,9 @@ class SyncContratosMixin(ColaSyncMixin):
                          daemon=True).start()
 
     def aprobar_documento_ia_y_avisar(self, documento_id):
-        # Lee sin la fila; guarda y avisa dentro de ella, como las demás syncs.
-        # Pendiente se queda en el cliente: solo regresa lo que ya se decidió.
-        if self.aprobar_documento_ia(documento_id, candado=_SYNC_FILA) in ("Aprobado", "Rechazado"):
-            with _SYNC_FILA:
-                self.sync_decision_documento(str(documento_id))
+        # Lee sin la fila y guarda dentro de ella. Si decidió, _doc_decidido avisa y recalcula;
+        # Pendiente se queda en el cliente.
+        self.aprobar_documento_ia(documento_id, candado=_SYNC_FILA)
 
     def _doc_decidido(self, documento_id, dueno_id, cliente_id):
         """Con otra cuenta: primero sale la decisión y luego, también en segundo plano, el
@@ -1234,8 +1232,21 @@ class SyncContratosMixin(ColaSyncMixin):
 
     def sync_recalcular(self, dueno_id, cliente_id):
         """Cliente: recalcula los contratos con ese contratista, escribiendo como la
-        cuenta (corre en la cola, sin el usuario de una petición)."""
-        self.sync_yo()._doc_recalcular(dueno_id, {cliente_id})
+        cuenta (corre en la cola, sin el usuario de una petición). Cada contrato es un
+        paso aparte: entre uno y otro pueden salir las decisiones de otros documentos."""
+        fr, fc = self.ctr_f["relaciones_entre_empresas"], self.ctr_f["contratos_de_servicio"]
+        for rel in self._ctr_find(self.RELACIONES_FORM, {f"answers.{fr['contratista_id']}": dueno_id,
+                                                         f"answers.{fr['cliente_id']}": cliente_id}):
+            relacion_id = str(rel["_id"])
+            for c in self._ctr_find(self.CONTRATOS_FORM, {f"answers.{fc['relacion_id']}": relacion_id}):
+                self._sync_en_fondo((self.sync_recalcular_contrato, (str(c["_id"]),), {}))
+            self._sync_en_fondo((self.sync_recalcular_relacion, (relacion_id,), {}))
+
+    def sync_recalcular_contrato(self, contrato_id):
+        self.sync_yo().recalcular_contrato(contrato_id)
+
+    def sync_recalcular_relacion(self, relacion_id):
+        self.sync_yo().recalcular_relacion(relacion_id)
 
     def _sync_documentos_que_tengo(self, yo, dueno_id, ids):
         """Cliente: {id: versiones, o "borrado"} de los documentos de ese contratista

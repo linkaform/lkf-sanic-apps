@@ -300,7 +300,7 @@ class DocumentosMixin:
                 a[f["versiones"]] = versiones[:-1] + [ultima]
             self._ctr_patch(self.DOCUMENTOS_FORM, str(documento_id), a, "aprobar_documento_ia")
         if decision != "Pendiente":
-            self._doc_recalcular(empresa_id, {cliente_id})
+            self._doc_decidido(str(documento_id), empresa_id, cliente_id)
         return decision
 
     def _doc_estatus(self, a):
