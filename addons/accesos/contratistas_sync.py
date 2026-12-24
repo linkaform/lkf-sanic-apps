@@ -148,11 +148,16 @@ class SyncError(Exception):
 ESPERAS_REINTENTO = (5, 30, 120)
 
 
+# LinkaForm, cuando alguien más está escribiendo ese registro (dos clientes que
+# deciden a la vez): se libera en segundos.
+OCUPADO = "Another request is using the form answer record"
+
+
 def _reintentable(e):
-    """Solo se reintenta lo pasajero: la otra cuenta no respondió o respondió
-    con 5xx. Un 4xx (la otra cuenta lo rechazó) o un error de aquí no cambia
-    por volver a intentarlo."""
-    return isinstance(e, SyncError) and (e.red or (e.status or 0) >= 500)
+    """Solo se reintenta lo pasajero: la otra cuenta no respondió o respondió con
+    5xx, o el registro estaba ocupado. Un 4xx (la otra cuenta lo rechazó) o un error
+    de aquí no cambia por volver a intentarlo."""
+    return (isinstance(e, SyncError) and (e.red or (e.status or 0) >= 500)) or OCUPADO in str(e)
 
 
 def _es_rechazo(e):
