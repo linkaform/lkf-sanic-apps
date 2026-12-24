@@ -875,7 +875,7 @@ class SyncContratosMixin(ColaSyncMixin):
                     break
         print(f"[sync] cuadre: {bien} de {len(enviar) + len(borrar)} documento(s) mandados", flush=True)
 
-    def _sync_seguro(self, fn, *args, reintentos=False, **kw):
+    def _sync_seguro(self, fn, *args, reintentos=False, al_reintentar=None, **kw):
         """Corre fn sin dejar que un error de la otra cuenta tumbe al que llama.
         Con `reintentos` (solo desde _sync_en_fondo, que ya va en su hilo) los
         errores pasajeros se reintentan con ESPERAS_REINTENTO; en línea es un
@@ -890,6 +890,11 @@ class SyncContratosMixin(ColaSyncMixin):
                     print(f"[sync] {fn.__name__}{args} falló, reintento {n}/{len(esperas)} "
                           f"en {esperas[n - 1]} s: {e}")
                     time.sleep(esperas[n - 1])
+                    try:
+                        if al_reintentar:
+                            al_reintentar()
+                    except Exception as x:  # noqa: BLE001 — el envío sigue
+                        print(f"[sync] {fn.__name__}{args} no se pudo volver a apartar: {x}")
                     continue
                 fin = " (sin más reintentos)" if n > 1 else ""
                 print(f"[sync] {fn.__name__}{args} no se pudo mandar{fin}: {e}")
@@ -905,7 +910,14 @@ class SyncContratosMixin(ColaSyncMixin):
         pasos = [(self._cola_anotar(fn, args, kw), fn, args, kw) for fn, args, kw in pasos]
 
         def correr():
-            with _SYNC_FILA:
+            try:
+                _SYNC_FILA.acquire()
+            except Exception as e:  # noqa: BLE001 — sin la fila no se manda aquí: lo toma sync_retomar
+                print(f"[sync] no se pudo tomar la fila: {e}", flush=True)
+                for clave in filter(None, (p[0] for p in pasos)):
+                    self._cola_sin_fila(clave, e)
+                return
+            try:
                 for clave, fn, args, kw in pasos:
                     if not clave:
                         self._sync_seguro(fn, *args, reintentos=True, **kw)
@@ -914,6 +926,8 @@ class SyncContratosMixin(ColaSyncMixin):
                         self._cola_correr(clave, reintentos=True)
                     except Exception as e:  # noqa: BLE001
                         print(f"[sync] {clave} falló en la cola: {e}", flush=True)
+            finally:
+                _SYNC_FILA.release()
 
         threading.Thread(target=correr, daemon=True).start()
 
