@@ -112,12 +112,18 @@ def _load_account_settings():
     print('USERNAME activo tras account_settings real:', settings.config.get('USERNAME'))
 
 
+# Mongo de preprod, de los sandboxes y de una maquina de desarrollo.
+_MONGO_NO_PROD = ('dbs2.lkf.cloud', 'preprod', 'sbx-', '192.168.', 'localhost', '127.0.0.1')
+
+
 def _couch_de_la_cuenta(config):
-    """CouchDB del mismo ambiente que LinkaForm. La imagen no trae secrets/current_env, asi
-    que enviorment.py deja preprod (COUCH_ENV='dev'); account_settings.py corrige HOST y
-    Mongo pero no COUCH_ENV, y produccion terminaba en el CouchDB de desarrollo
-    (Unauthorized)."""
-    if not _USE_LOCAL_SETTINGS and config.get('HOST') == 'app.linkaform.com':
+    """CouchDB del mismo ambiente que la Mongo de la cuenta. La imagen no trae
+    secrets/current_env, asi que enviorment.py deja preprod (COUCH_ENV='dev');
+    account_settings.py corrige Mongo pero no COUCH_ENV, y produccion terminaba en el
+    CouchDB de desarrollo (Unauthorized). HOST no sirve para distinguir: en produccion
+    es la direccion interna (localapp.linkaform.com:8080)."""
+    mongo = str(config.get('MONGODB_HOST') or '')
+    if not _USE_LOCAL_SETTINGS and mongo and not any(m in mongo for m in _MONGO_NO_PROD):
         config['COUCH_ENV'] = 'prod'
 
 
