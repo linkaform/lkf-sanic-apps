@@ -112,7 +112,17 @@ def _load_account_settings():
     print('USERNAME activo tras account_settings real:', settings.config.get('USERNAME'))
 
 
+def _couch_de_la_cuenta(config):
+    """CouchDB del mismo ambiente que LinkaForm. La imagen no trae secrets/current_env, asi
+    que enviorment.py deja preprod (COUCH_ENV='dev'); account_settings.py corrige HOST y
+    Mongo pero no COUCH_ENV, y produccion terminaba en el CouchDB de desarrollo
+    (Unauthorized)."""
+    if not _USE_LOCAL_SETTINGS and config.get('HOST') == 'app.linkaform.com':
+        config['COUCH_ENV'] = 'prod'
+
+
 _load_account_settings()
+_couch_de_la_cuenta(settings.config)
 
 settings.ENV = ENV
 
