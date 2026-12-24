@@ -3407,6 +3407,12 @@ async def post_get_umbral_ia(request: Request):
     return json({"data": response}, status=200)
 
 
+@accesos_bp.post("/configuracion/get_contadores_ia")
+async def post_get_contadores_ia(request: Request):
+    response = await asyncio.to_thread(service.get_contadores_ia)
+    return json({"data": response}, status=200)
+
+
 @accesos_bp.post("/configuracion/save_revision_ia")
 async def post_save_revision_ia(request: Request):
     p = _ocr_payload(request)

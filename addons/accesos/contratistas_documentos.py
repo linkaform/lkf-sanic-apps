@@ -173,6 +173,40 @@ class DocumentosMixin:
         self._ctr_patch(self.EMPRESAS_FORM, str(propia["_id"]), a, "set_umbral_ia")
         return {"umbral": umbral}
 
+    def _doc_decidio(self, version, quien):
+        """Marca quién decidió primero esa versión y cuándo. No cambia si después la
+        corrige otro: es lo que se cuenta por mes (get_contadores_ia)."""
+        f = self.ctr_f["documentos_de_cumplimiento"]
+        if version.get(f["version_decidio"]):
+            return version
+        return {**version, f["version_decidio"]: quien, f["version_decidio_fecha"]: self._doc_ahora()}
+
+    def get_contadores_ia(self, meses=12):
+        """Documentos de contratistas decididos por mes, con y sin IA, del más reciente al
+        más viejo. Cada versión cuenta una vez, en el mes de su primera decisión."""
+        self._req_solo_mi_cuenta()
+        self._doc_requiere_forma()
+        f = self.ctr_f["documentos_de_cumplimiento"]
+        mia = str(self.ctr_empresa_propia()["_id"])
+        hoy = self._ctr_hoy()
+        claves = [f"{(n := hoy.year * 12 + hoy.month - 1 - i) // 12}-{n % 12 + 1:02d}" for i in range(max(1, min(int(meses or 12), 24)))]
+        cuenta = {c: {"mes": c, "con_ia": 0, "sin_ia": 0} for c in claves}
+        for r in self._ctr_find(self.DOCUMENTOS_FORM, {f"answers.{f['compartido_con']}.{f['compartido_con_id']}": mia}):
+            a = r.get("answers") or {}
+            versiones = a.get(f["versiones"]) or [{}]
+            decisiones = [(v.get(f["version_decidio"]), v.get(f["version_decidio_fecha"])) for v in versiones]
+            if not decisiones[-1][0]:
+                # Decidido antes de que se guardara la marca: sale de la aprobación vigente.
+                x = next((x for x in a.get(f["aprobaciones"]) or [] if str(x.get(f["aprobacion_cliente_id"]) or "") == mia), {})
+                if label(DECISIONES, x.get(f["aprobacion_decision"])) in ("Aprobado", "Rechazado"):
+                    ia = str(x.get(f["aprobacion_revisor"]) or "").startswith("IA (")
+                    decisiones[-1] = ("IA" if ia else "Persona", x.get(f["aprobacion_fecha"]))
+            for quien, fecha in decisiones:
+                mes = cuenta.get(str(fecha or "")[:7])
+                if quien and mes:
+                    mes["con_ia" if quien == "IA" else "sin_ia"] += 1
+        return {"meses": [{**m, "total": m["con_ia"] + m["sin_ia"]} for m in cuenta.values()]}
+
     def probar_revision_ia(self, archivo, criterios=None, prompt_ia=None, requerimiento_id=None, nombre=None,
                            ambito=None):
         """Qué contestaría y decidiría la IA con esta configuración, aunque no se
@@ -257,6 +291,8 @@ class DocumentosMixin:
                 ultima = {**versiones[-1], f["version_estatus"]: opt(estatus)}
                 if decision == "Rechazado":
                     ultima[f["version_motivo_rechazo"]] = motivo
+                if decision != "Pendiente":
+                    ultima = self._doc_decidio(ultima, "IA")
                 a[f["versiones"]] = versiones[:-1] + [ultima]
             self._ctr_patch(self.DOCUMENTOS_FORM, str(documento_id), a, "aprobar_documento_ia")
         if decision != "Pendiente":
@@ -648,7 +684,7 @@ class DocumentosMixin:
                 ultima[f["version_motivo_rechazo"]] = motivo
             else:
                 ultima.pop(f["version_motivo_rechazo"], None)
-            a[f["versiones"]] = versiones[:-1] + [ultima]
+            a[f["versiones"]] = versiones[:-1] + [self._doc_decidio(ultima, "Persona")]
         self._ctr_patch(self.DOCUMENTOS_FORM, str(documento_id), a, "review_documento")
         self._doc_recalcular(str(a.get(f["dueno_empresa_id"]) or ""), {mi_empresa})
         return self.get_documento(documento_id)

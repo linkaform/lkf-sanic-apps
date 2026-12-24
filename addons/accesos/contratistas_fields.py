@@ -295,6 +295,8 @@ CONTRATISTAS_FIELDS = {
         'aprobacion_motivo': '57c4425e392d61aef81bbccd',
         'no_compartir_con': 'acb8d4653c198b65869a5102',
         'comentario_cliente_id': 'b58429dec783183124bce843',
+        'version_decidio': 'b4bc343edd10d9badd865969',
+        'version_decidio_fecha': '197518c0adf0c60921169464',
     },
     'cumplimiento_de_requerimientos': {
         'relacion_id': '3481e18bf4ce9c7f82ed1eef',
