@@ -119,14 +119,12 @@ class EquivalenciasMixin:
         mio = str(a.get(f["requerimiento_id"]) or "")
         if not mio:
             return None
-        if mio in pedidos:
-            return pedidos[mio]
         canon = self._eqv_canon(mio, mapa)
         nivel = label(NIVELES, a.get(f["dueno_tipo"])) or "Empresa"
         periodo = periodicidad_de(a.get(f["periodo_clave"]))
         sirven = {i: p for i, p in pedidos.items() if p["nivel"] == nivel and p["periodicidad"] in (UNICA, periodo)
                   and self._eqv_canon(i, mapa) == canon}
-        return sirven.get(tiene) or next(iter(sirven.values()), None)
+        return sirven.get(tiene) or pedidos.get(mio) or next(iter(sirven.values()), None)
 
     def _eqv_excluidos(self, a):
         """Clientes a los que el dueño se lo quitó a mano: no se les vuelve a compartir solo."""
@@ -224,7 +222,8 @@ class EquivalenciasMixin:
             if not self._eqv_ajustar(dict(d.get("answers") or {}), *caso):
                 continue
             try:
-                self._eqv_guardar_ajuste(str(d["_id"]), caso)
+                if not self._eqv_guardar_ajuste(str(d["_id"]), caso):
+                    continue
             except Exception as e:  # noqa: BLE001  uno que siempre falla no detiene a los demás
                 fallos.append(e)
                 if len(fallos) >= MAX_FALLOS:
@@ -239,11 +238,12 @@ class EquivalenciasMixin:
         # Se relee: el PATCH reemplaza todo y pudo llegar una decisión mientras tanto.
         a = dict((self._ctr_get(self.DOCUMENTOS_FORM, documento_id) or {}).get("answers") or {})
         if not a or not self._eqv_ajustar(a, *caso):
-            return
+            return False
         a[f["estatus"]] = opt(self._doc_estatus(a))
         if a.get(f["versiones"]):
             a[f["versiones"]] = a[f["versiones"]][:-1] + [{**a[f["versiones"]][-1], f["version_estatus"]: a[f["estatus"]]}]
         self._ctr_patch(self.DOCUMENTOS_FORM, documento_id, a, "compartir_documento")
+        return True
 
     def _eqv_answers_para(self, relacion_id):
         """fn(answers) -> lo que se le manda a ese cliente: con su requerimiento, y sin

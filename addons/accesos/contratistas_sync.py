@@ -1419,7 +1419,8 @@ class SyncContratosMixin(ColaSyncMixin):
         versiones = list(a.get(f["versiones"]) or [])
         if int(p.get("version") or 0) != len(versiones):
             self._ctr_error("La decisión es de una versión anterior del documento.", 409)
-        if p.get("requerimiento") and p["requerimiento"] != yo._eqv_req_de(a, cliente_id):
+        # Vacío también cuenta (allá lo tiene sin requerimiento); None es una versión anterior.
+        if p.get("requerimiento") is not None and p["requerimiento"] != yo._eqv_req_de(a, cliente_id):
             self._ctr_error("La decisión es de otro requerimiento: el contratista ya lo cambió.", 409)
         llega = p.get("aprobacion") or {}
         campos = ("aprobacion_decision", "aprobacion_revisor", "aprobacion_fecha", "aprobacion_motivo")
@@ -1478,7 +1479,7 @@ class SyncContratosMixin(ColaSyncMixin):
             if (d is None and documento_id in borrados_alla) or versiones < suyas:
                 sin_tocar.append(documento_id)  # allá lo borraron o tienen más versiones: no se pisa
                 continue
-            otro_req = bool((d or {}).get("requerimiento")) and d["requerimiento"] != yo._eqv_req_de(a, cliente_id)
+            otro_req = (d or {}).get("requerimiento") is not None and d["requerimiento"] != yo._eqv_req_de(a, cliente_id)
             # La decisión de una versión anterior o de otro requerimiento no se acepta:
             # primero le llega lo nuevo.
             if d is not None and versiones == suyas and not otro_req:

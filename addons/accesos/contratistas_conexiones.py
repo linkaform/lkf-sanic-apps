@@ -486,7 +486,10 @@ class ConexionesMixin:
 
         cambios, por_forma = [], {}
         for form, campos in self._cnx_refs_empresa():
-            ors = [{f"answers.{c}" if g is None else f"answers.{g}.{c}": viejo} for g, c in campos]
+            fd = self.ctr_f["documentos_de_cumplimiento"]
+            varios = {fd["no_compartir_con"], fd["comentario_cliente_id"]}  # ids separados por coma
+            ors = [{f"answers.{c}" if g is None else f"answers.{g}.{c}":
+                    {"$regex": f"(^|,){viejo}(,|$)"} if c in varios else viejo} for g, c in campos]
             for r in self._ctr_find(form, {"$or": ors}):
                 a = self._cnx_repuntar(r.get("answers") or {}, campos, viejo, nuevo)
                 if a is not None:
