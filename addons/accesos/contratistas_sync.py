@@ -548,8 +548,9 @@ class SyncContratosMixin(ColaSyncMixin):
         con = self.sync_conexion(a.get(fc["relacion_id"]), "Contratista")
         if not con:
             return None
-        # Lo que ya subí de esta gente y este cliente pide va en la misma llamada.
-        self._sync_seguro(self.sync_yo()._eqv_compartir_relacion, a.get(fc["relacion_id"]))
+        # Lo que ya subí y este cliente ahora pide; se manda en su propio paso, al terminar este.
+        nuevos = self._sync_seguro(self.sync_compartir_relacion, str(a.get(fc["relacion_id"]) or ""))
+        nuevos = nuevos if isinstance(nuevos, list) else []
         emp = self.Employee
         ef = emp.employee_fields
         renglones = a.get(fc["empleados"]) or []
@@ -582,7 +583,7 @@ class SyncContratosMixin(ColaSyncMixin):
         faltan = []
         for documento_id, versiones in docs.items():
             activo = dueno_activo[documento_id]
-            if isinstance(aceptados, list) and activo in activos and activo not in aceptados:
+            if documento_id in nuevos or isinstance(aceptados, list) and activo in activos and activo not in aceptados:
                 continue  # el contrato ya no pide ese tipo de activo: allá rechazan sus documentos
             # Un cliente con una versión anterior no contesta qué tiene: van todos.
             if not isinstance(alla, dict) or self._sync_le_falta(versiones, alla.get(documento_id)):
@@ -635,14 +636,28 @@ class SyncContratosMixin(ColaSyncMixin):
         if (self.sync_llamar(con, "ping", {}) or {}).get("lote"):
             return self._sync_documentos_en_lote(con, ids)
         for documento_id in ids:
-            self.sync_documento(documento_id, solo=con)
+            try:
+                self.sync_documento(documento_id, solo=con)
+            except SyncError as e:  # el que allá rechazan no detiene a los demás
+                if not _es_rechazo(e):
+                    raise
+                print(f"[sync] {documento_id} no entró en la otra cuenta: {e}", flush=True)
         return len(ids)
 
     def sync_compartir_relacion(self, relacion_id):
-        """Contratista: el cliente pide algo nuevo; le comparte lo que ya tengo de eso."""
-        ids = self.sync_yo()._eqv_compartir_relacion(relacion_id)
-        if ids:
-            self.sync_mandar_documentos({relacion_id: ids})
+        """Contratista: deja mis documentos como los pide hoy ese cliente y se los manda.
+        Si falla a la mitad, lo ya cambiado se manda y el resto se toma al repetirlo."""
+        yo, ids = self.sync_yo(), []
+        try:
+            for documento_id in yo._eqv_aplicar(relacion_id):
+                ids.append(documento_id)
+        finally:
+            if ids and self.sync_conexion(relacion_id, "Contratista"):
+                self.sync_mandar_documentos({relacion_id: ids})
+            elif ids:  # el cliente está en esta misma cuenta
+                fr = self.ctr_f["relaciones_entre_empresas"]
+                ra = (self._ctr_get(self.RELACIONES_FORM, relacion_id) or {}).get("answers") or {}
+                yo._doc_recalcular(str(ra.get(fr["contratista_id"]) or ""), {str(ra.get(fr["cliente_id"]) or "")})
         return ids
 
     @staticmethod
@@ -755,6 +770,7 @@ class SyncContratosMixin(ColaSyncMixin):
         return self.sync_llamar(con, "decision_documento", {
             "documento_id": str(documento_id), "aprobacion": aprobacion,
             "version": len(a.get(f["versiones"]) or []),
+            "requerimiento": str(a.get(f["requerimiento_id"]) or ""),
             # El cliente explica su decisión en el hilo (comment_documento).
             "comentarios": a.get(f["comentarios"]) or []})
 
@@ -777,6 +793,7 @@ class SyncContratosMixin(ColaSyncMixin):
             decision, fecha = self._sync_decision_de(a, cliente_id)
             tengo[str(rec["_id"])] = {"id": str(rec["_id"]), "versiones": len(a.get(f["versiones"]) or []),
                                       "decision": decision, "fecha": fecha,
+                                      "requerimiento": str(a.get(f["requerimiento_id"]) or ""),
                                       "comentarios": _huellas_comentarios(f, a.get(f["comentarios"]))}
         # Borrados aquí (LinkaForm les vacía las respuestas: no se sabe de quién eran).
         # El contratista no los vuelve a mandar.
@@ -1402,6 +1419,8 @@ class SyncContratosMixin(ColaSyncMixin):
         versiones = list(a.get(f["versiones"]) or [])
         if int(p.get("version") or 0) != len(versiones):
             self._ctr_error("La decisión es de una versión anterior del documento.", 409)
+        if p.get("requerimiento") and p["requerimiento"] != yo._eqv_req_de(a, cliente_id):
+            self._ctr_error("La decisión es de otro requerimiento: el contratista ya lo cambió.", 409)
         llega = p.get("aprobacion") or {}
         campos = ("aprobacion_decision", "aprobacion_revisor", "aprobacion_fecha", "aprobacion_motivo")
         nueva = {f["aprobacion_cliente_id"]: cliente_id, f["aprobacion_cliente"]: compartido[cliente_id],
@@ -1458,8 +1477,10 @@ class SyncContratosMixin(ColaSyncMixin):
             if (d is None and documento_id in borrados_alla) or versiones < suyas:
                 sin_tocar.append(documento_id)  # allá lo borraron o tienen más versiones: no se pisa
                 continue
-            # La decisión de una versión anterior no se acepta: primero le llega la nueva.
-            if d is not None and versiones == suyas:
+            otro_req = bool((d or {}).get("requerimiento")) and d["requerimiento"] != yo._eqv_req_de(a, cliente_id)
+            # La decisión de una versión anterior o de otro requerimiento no se acepta:
+            # primero le llega lo nuevo.
+            if d is not None and versiones == suyas and not otro_req:
                 suya = (d.get("decision"), str(d.get("fecha") or ""))
                 if me_faltan or (suya[0] in ("Aprobado", "Rechazado")
                                  and suya != yo._sync_decision_de(a, cliente_id)):
@@ -1467,7 +1488,7 @@ class SyncContratosMixin(ColaSyncMixin):
                     # su decisión, le pisaría el motivo del rechazo en la versión.
                     decisiones.append(documento_id)
                     continue
-            if d is None or versiones > suyas or le_faltan:
+            if d is None or versiones > suyas or otro_req or le_faltan:
                 if en_contrato(a):
                     enviar.append(documento_id)
                 else:

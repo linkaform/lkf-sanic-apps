@@ -220,7 +220,7 @@ class DocumentosMixin:
                         if str(x.get(f["aprobacion_cliente_id"]) or "") == cliente_id), None)
             pendiente = bool(mia) and mia.get(f["aprobacion_decision"]) == opt("Pendiente")
             archivo = self._ctr_archivo(a.get(f["archivo"]))
-            firma = ((archivo or {}).get("file_url"), len(a.get(f["versiones"]) or []))
+            firma = ((archivo or {}).get("file_url"), len(a.get(f["versiones"]) or []), a.get(f["requerimiento_id"]))
             return a, mia, pendiente, archivo, firma
 
         a, mia, pendiente, archivo, firma = leer()
@@ -281,13 +281,63 @@ class DocumentosMixin:
         todos = a.get(f["comentarios"]) or []
         if not empresa_id or empresa_id == str(a.get(f["dueno_empresa_id"]) or ""):
             return todos
-        return [c for c in todos if str(c.get(f["comentario_cliente_id"]) or empresa_id) == empresa_id]
+        return [c for c in todos if empresa_id in str(c.get(f["comentario_cliente_id"]) or empresa_id).split(",")]
+
+    def _doc_sellar_comentarios(self, a, nuevos):
+        """Antes de compartirlo con más clientes: los comentarios viejos no dicen de quién
+        son, así que se quedan solo con los clientes que ya los veían."""
+        f = self.ctr_f["documentos_de_cumplimiento"]
+        previos = [str(x.get(f["compartido_con_id"]) or "") for x in a.get(f["compartido_con"]) or []]
+        if previos and set(nuevos) - set(previos):
+            a[f["comentarios"]] = [c if c.get(f["comentario_cliente_id"]) else {**c, f["comentario_cliente_id"]: ",".join(previos)}
+                                   for c in a.get(f["comentarios"]) or []]
+
+    def _doc_contratos_con(self, contratista_id, cliente_id):
+        """Ids de los contratos entre esas dos empresas."""
+        fc = self.ctr_f["contratos_de_servicio"]
+        return {str(c["_id"]) for c in self._ctr_find(self.CONTRATOS_FORM, {
+            f"answers.{fc['contratista_id']}": str(contratista_id or ""), f"answers.{fc['cliente_id']}": str(cliente_id or "")})}
+
+    def _doc_vista_cliente(self, a, cliente_id, contratos=None):
+        """Las respuestas como las ve ese cliente: con el requerimiento que él pide y sin
+        nada de los demás (con quién más se compartió, qué decidieron o comentaron, sus contratos)."""
+        f = self.ctr_f["documentos_de_cumplimiento"]
+        a = dict(a or {})
+        otros = any(str(x.get(f["compartido_con_id"]) or "") != cliente_id for x in a.get(f["compartido_con"]) or [])
+        suyos = []
+        for c in self._doc_comentarios_para(a, cliente_id):
+            de_todos = {k: v for k, v in c.items() if k != f["comentario_cliente_id"]}
+            suyos.append({**de_todos, f["comentario_cliente_id"]: cliente_id} if c.get(f["comentario_cliente_id"]) else de_todos)
+        a[f["comentarios"]] = suyos
+        for grupo, campo in (("compartido_con", "compartido_con_id"), ("aprobaciones", "aprobacion_cliente_id")):
+            a[f[grupo]] = [x for x in a.get(f[grupo]) or [] if str(x.get(f[campo]) or "") == cliente_id]
+        if a.get(f["contratos"]):
+            contratos = self._doc_contratos_con(a.get(f["dueno_empresa_id"]), cliente_id) if contratos is None else contratos
+            a[f["contratos"]] = [x for x in a[f["contratos"]] if str(x.get(f["contratos_id"]) or "") in contratos]
+        a.pop(f["no_compartir_con"], None)
+        a[f["estatus"]] = opt(self._doc_estatus(a))
+        if otros:
+            # El estatus y el motivo de cada versión pueden ser la decisión de otro cliente.
+            ajenos = (f["version_estatus"], f["version_motivo_rechazo"])
+            a[f["versiones"]] = [{k: v for k, v in x.items() if k not in ajenos} for x in a.get(f["versiones"]) or []]
+            mia = next(iter(a[f["aprobaciones"]]), {})
+            if a[f["versiones"]]:
+                a[f["versiones"]][-1][f["version_estatus"]] = a[f["estatus"]]
+                if label(DECISIONES, mia.get(f["aprobacion_decision"])) == "Rechazado" and mia.get(f["aprobacion_motivo"]):
+                    a[f["versiones"]][-1][f["version_motivo_rechazo"]] = mia[f["aprobacion_motivo"]]
+        suyo = next(iter(a[f["compartido_con"]]), {})
+        if suyo.get(f["compartido_con_requerimiento_id"]):
+            a[f["requerimiento_id"]] = suyo[f["compartido_con_requerimiento_id"]]
+            a[f["requerimiento"]] = suyo.get(f["compartido_con_requerimiento"]) or ""
+        return a
 
     # -------------------------------------------------------------- salida
 
     def doc_out(self, rec, mi_empresa=None):
         f = self.ctr_f["documentos_de_cumplimiento"]
         a = rec.get("answers") or {}
+        if mi_empresa and mi_empresa != str(a.get(f["dueno_empresa_id"]) or ""):
+            a = self._doc_vista_cliente(a, mi_empresa)
 
         def ref(k_id, k):
             return {"id": str(a.get(f[k_id])), "nombre": a.get(f[k]) or ""} if a.get(f[k_id]) else None
@@ -337,7 +387,7 @@ class DocumentosMixin:
                 **({"motivo_rechazo": v[f["version_motivo_rechazo"]]} if v.get(f["version_motivo_rechazo"]) else {}),
             } for i, v in enumerate(a.get(f["versiones"]) or [])],
             "comentarios": [{"autor": c.get(f["comentario_autor"]) or "", "fecha": c.get(f["comentario_fecha"]) or "",
-                             "texto": c.get(f["comentario_texto"]) or ""} for c in self._doc_comentarios_para(a, mi_empresa)],
+                             "texto": c.get(f["comentario_texto"]) or ""} for c in a.get(f["comentarios"]) or []],
             "aprobaciones": [{
                 "cliente": {"id": str(x.get(f["aprobacion_cliente_id"]) or ""), "nombre": x.get(f["aprobacion_cliente"]) or ""},
                 "decision": label(DECISIONES, x.get(f["aprobacion_decision"])) or "Pendiente",
@@ -536,8 +586,8 @@ class DocumentosMixin:
             if d.get("nombre"):
                 a[f["nombre"]] = str(d["nombre"]).strip()
             if not a.get(f["compartido_con"]):  # nadie lo pedía cuando se subió
-                for cliente_id, cliente in self._eqv_clientes(a).items():
-                    self._eqv_compartir_en(a, cliente_id, cliente)
+                for cliente_id, (cliente, req) in self._eqv_clientes(a).items():
+                    self._eqv_compartir_en(a, cliente_id, cliente, req)
             a[f["estatus"]] = opt(self._doc_estatus(a))
             self._ctr_patch(self.DOCUMENTOS_FORM, str(rec["_id"]), a, "reemplazar_documento")
             clientes = {str(x.get(f["compartido_con_id"])) for x in a.get(f["compartido_con"]) or []}
@@ -586,6 +636,7 @@ class DocumentosMixin:
             if nombre_req is None:
                 self._doc_error("El requerimiento no existe.", 404)
             a.update({f["requerimiento_id"]: req_id, f["requerimiento"]: nombre_req})
+        a.update(self._doc_datos_in(d))  # antes de compartir: el periodo dice quién lo pide
         if d.get("compartido_con") is None:
             clientes = self._eqv_clientes(a)  # solo los que piden este documento
         else:
@@ -595,10 +646,11 @@ class DocumentosMixin:
             if ajenos:
                 self._doc_error("Solo puedes compartir con tus clientes activos.", 403)
             a[f["no_compartir_con"]] = ",".join(i for i in clientes if i not in pedidos)
-            clientes = {i: clientes[i] for i in pedidos}
-        a[f["compartido_con"]] = [{f["compartido_con_id"]: i, f["compartido_con_nombre"]: n} for i, n in clientes.items()]
-        a[f["aprobaciones"]] = [{f["aprobacion_cliente_id"]: i, f["aprobacion_cliente"]: n,
-                                 f["aprobacion_decision"]: opt("Pendiente")} for i, n in clientes.items()]
+            piden = self._eqv_clientes(a)
+            clientes = {i: piden.get(i) or (clientes[i], None) for i in pedidos}
+        a[f["compartido_con"]], a[f["aprobaciones"]] = [], []
+        for i, (n, req) in clientes.items():
+            self._eqv_compartir_en(a, i, n, req)
         contratos = []
         fc = self.ctr_f["contratos_de_servicio"]
         for cid in d.get("contratos") or []:
@@ -607,7 +659,6 @@ class DocumentosMixin:
                 self._doc_error(f"El contrato {cid} no existe o no es tuyo.", 404)
             contratos.append({f["contratos_id"]: str(c["_id"]), f["contratos_nombre"]: (c.get("answers") or {}).get(fc["folio"]) or ""})
         a[f["contratos"]] = contratos
-        a.update(self._doc_datos_in(d))
         documento_id = self._ctr_post(self.DOCUMENTOS_FORM, a, "upload_documento")
         if not documento_id:
             self._doc_error("LinkaForm no regresó el id del documento.", 500)
@@ -673,13 +724,14 @@ class DocumentosMixin:
         if ajenos:
             self._doc_error("Solo puedes compartir con tus clientes activos.", 403)
         nuevos = {i: activos.get(i) or antes.get(i) or "" for i in pedidos}
-        previas = {str(x.get(f["aprobacion_cliente_id"]) or ""): x for x in a.get(f["aprobaciones"]) or []}
-        a[f["compartido_con"]] = [{f["compartido_con_id"]: i, f["compartido_con_nombre"]: n} for i, n in nuevos.items()]
-        a[f["aprobaciones"]] = [previas.get(i) or {f["aprobacion_cliente_id"]: i, f["aprobacion_cliente"]: n,
-                                                   f["aprobacion_decision"]: opt("Pendiente")}
-                                for i, n in nuevos.items()]
         # Que las equivalencias no se lo vuelvan a compartir a quien se lo quitó.
         a[f["no_compartir_con"]] = ",".join(sorted((self._eqv_excluidos(a) | set(antes)) - set(nuevos)))
+        self._doc_sellar_comentarios(a, nuevos)  # antes de quitar a los que ya no
+        for grupo, campo in (("compartido_con", "compartido_con_id"), ("aprobaciones", "aprobacion_cliente_id")):
+            a[f[grupo]] = [x for x in a.get(f[grupo]) or [] if str(x.get(f[campo]) or "") in nuevos]
+        piden = self._eqv_clientes(a) if set(nuevos) - set(antes) else {}
+        for i in [i for i in nuevos if i not in antes]:
+            self._eqv_compartir_en(a, i, nuevos[i], (piden.get(i) or (None, None))[1])
         estatus = self._doc_estatus(a)
         a[f["estatus"]] = opt(estatus)
         versiones = list(a.get(f["versiones"]) or [])
