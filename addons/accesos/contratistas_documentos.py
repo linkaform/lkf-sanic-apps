@@ -35,6 +35,10 @@ from .contratistas_contratos import _fecha, _int, label, opt
 AMBITOS = ["Empresa", "Persona", "Equipo"]
 ESTATUS_DOC = ["Por revisar", "Aceptado", "Rechazado", "Vencido"]
 DECISIONES = ["Pendiente", "Aprobado", "Rechazado"]
+# Lo último que aprobó ese cliente, mientras la versión nueva no se aprueba (_doc_previa).
+PREVIA = ("aprobacion_previa_version", "aprobacion_previa_vence")
+# Para qué se aprobó: si algo de esto cambia, la aprobación ya no vale.
+DESTINO = ("requerimiento_id", "dueno_tipo", "dueno_empleado_id", "dueno_equipo_id", "periodo_clave")
 ORIGENES = ["Carga", "Carga masiva", "Sesión"]
 # En `compartido_con_requerimiento_id`: el cliente lo tiene, pero no cubre nada que él pida.
 SIN_REQUERIMIENTO = "ninguno"
@@ -283,7 +287,8 @@ class DocumentosMixin:
             # Pendiente también se guarda: el revisor ve por qué la IA no decidió.
             nueva = {**mia, f["aprobacion_decision"]: opt(decision),
                      f["aprobacion_revisor"]: f"IA ({confianza} %)", f["aprobacion_fecha"]: self._doc_ahora()}
-            nueva.pop(f["aprobacion_motivo"], None)
+            for k in ("aprobacion_motivo", *(PREVIA if decision == "Aprobado" else ())):
+                nueva.pop(f[k], None)
             if motivo:
                 nueva[f["aprobacion_motivo"]] = motivo
             a[f["aprobaciones"]] = [nueva if x is mia else x for x in a.get(f["aprobaciones"]) or []]
@@ -438,6 +443,10 @@ class DocumentosMixin:
                 "cliente": {"id": str(x.get(f["aprobacion_cliente_id"]) or ""), "nombre": x.get(f["aprobacion_cliente"]) or ""},
                 "decision": label(DECISIONES, x.get(f["aprobacion_decision"])) or "Pendiente",
                 **revision(x),
+                # La versión que ese cliente ya había aprobado y sigue contando.
+                **({"previa": {"version": _int(x[f["aprobacion_previa_version"]]),
+                               "vigencia_fin": x.get(f["aprobacion_previa_vence"]) or None}}
+                   if x.get(f["aprobacion_previa_version"]) else {}),
             } for x in a.get(f["aprobaciones"]) or []],
         }
         decs = [x["decision"] for x in out["aprobaciones"]]
@@ -592,6 +601,21 @@ class DocumentosMixin:
                 f["version_estatus"]: opt("Por revisar"), f["version_subido_por"]: self._ctr_autor(),
                 f["version_fecha"]: self._doc_ahora()}
 
+    def _doc_previa(self, aprobacion, a=None):
+        """Lo último que ese cliente aprobó, para que siga contando mientras no apruebe
+        la versión nueva. Con `a` (el documento antes de reemplazarlo), su versión
+        aprobada pasa a ser la previa; si no la había aprobado, se conserva la que traía."""
+        f = self.ctr_f["documentos_de_cumplimiento"]
+        if a is not None and label(DECISIONES, aprobacion.get(f["aprobacion_decision"])) == "Aprobado":
+            previa = {"aprobacion_previa_version": len(a.get(f["versiones"]) or []) or 1,
+                      "aprobacion_previa_vence": a.get(f["vigencia_fin"])}
+            return {f[k]: v for k, v in previa.items() if v}
+        return {f[k]: aprobacion[f[k]] for k in PREVIA if aprobacion.get(f[k])}
+
+    def _doc_cambio_destino(self, antes, ahora):
+        f = self.ctr_f["documentos_de_cumplimiento"]
+        return any(str(antes.get(f[k]) or "") != str(ahora.get(f[k]) or "") for k in DESTINO)
+
     def _doc_mismo_destino(self, a, d):
         """Una versión nueva no cambia de requerimiento ni de periodo: si no, el
         documento sale de la fila que cubría y la deja sin archivo."""
@@ -619,24 +643,29 @@ class DocumentosMixin:
 
         if d.get("reemplaza_id"):
             rec = self._doc_visible(str(d["reemplaza_id"]), mi_empresa)
-            a = dict(rec.get("answers") or {})
+            antes = rec.get("answers") or {}
+            a = dict(antes)
             if str(a.get(f["dueno_empresa_id"]) or "") != mi_empresa:
                 self._doc_error("Solo el dueño del documento puede reemplazarlo.", 403)
             self._doc_mismo_destino(a, d)
+            # Reemplazar regresa todas las aprobaciones a Pendiente; lo que cada cliente
+            # ya había aprobado sigue contando hasta que apruebe la nueva.
+            a[f["aprobaciones"]] = [{f["aprobacion_cliente_id"]: x.get(f["aprobacion_cliente_id"]),
+                                     f["aprobacion_cliente"]: x.get(f["aprobacion_cliente"]),
+                                     f["aprobacion_decision"]: opt("Pendiente"), **self._doc_previa(x, a)}
+                                    for x in a.get(f["aprobaciones"]) or []]
             versiones = list(a.get(f["versiones"]) or [])
             a[f["versiones"]] = versiones + [self._doc_version(len(versiones) + 1, archivo)]
             a[f["archivo"]] = archivo
-            # Reemplazar regresa todas las aprobaciones a Pendiente.
-            a[f["aprobaciones"]] = [{f["aprobacion_cliente_id"]: x.get(f["aprobacion_cliente_id"]),
-                                     f["aprobacion_cliente"]: x.get(f["aprobacion_cliente"]),
-                                     f["aprobacion_decision"]: opt("Pendiente")}
-                                    for x in a.get(f["aprobaciones"]) or []]
             # La vigencia es de la versión: no heredar la anterior (si no, un
             # documento nuevo aprobado sale Vencido con la fecha de la v1).
             # Tampoco la lectura de la IA: es del archivo anterior (2612-1867).
             for k in ("vigencia_inicio", "vigencia_fin", "lectura_ia"):
                 a.pop(f[k], None)
             a.update(self._doc_datos_in(d))
+            if self._doc_cambio_destino(antes, a):  # le pusieron un periodo que no se aprobó
+                a[f["aprobaciones"]] = [{k: v for k, v in x.items() if k not in [f[p] for p in PREVIA]}
+                                        for x in a[f["aprobaciones"]]]
             if d.get("nombre"):
                 a[f["nombre"]] = str(d["nombre"]).strip()
             if not a.get(f["compartido_con"]):  # nadie lo pedía cuando se subió
@@ -740,6 +769,9 @@ class DocumentosMixin:
                  f["aprobacion_fecha"]: self._doc_ahora()}
         if motivo:
             nueva[f["aprobacion_motivo"]] = motivo
+        if decision == "Rechazado":  # rechazar la nueva no quita la que ya estaba aprobada
+            nueva.update(self._doc_previa(next((x for x in a.get(f["aprobaciones"]) or []
+                                                if str(x.get(f["aprobacion_cliente_id"]) or "") == mi_empresa), {})))
         aprobaciones = [x for x in a.get(f["aprobaciones"]) or []
                         if str(x.get(f["aprobacion_cliente_id"]) or "") != mi_empresa]
         a[f["aprobaciones"]] = aprobaciones + [nueva]
@@ -811,7 +843,8 @@ class DocumentosMixin:
         a = rec.get("answers") or {}
         if str(a.get(f["dueno_empresa_id"]) or "") != mi_empresa:
             self._doc_error("Solo el dueño del documento puede eliminarlo.", 403)
-        if any(label(DECISIONES, x.get(f["aprobacion_decision"])) == "Aprobado" for x in a.get(f["aprobaciones"]) or []):
+        if any(label(DECISIONES, x.get(f["aprobacion_decision"])) == "Aprobado" or x.get(f["aprobacion_previa_version"])
+               for x in a.get(f["aprobaciones"]) or []):
             self._doc_error("Un cliente ya aprobó este documento: solo se puede reemplazar.", 409)
         res = self.lkf_api.patch_record_list({"deleted_objects": [f"/api/infosync/form_answer/{rec['_id']}/"]})
         if isinstance(res, dict) and res.get("status_code") not in (None, 200, 201, 202, 204):

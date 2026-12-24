@@ -299,6 +299,8 @@ CONTRATISTAS_FIELDS = {
         'version_decidio_fecha': '197518c0adf0c60921169464',
         'compartido_con_requerimiento_id': '98fdc898c39281a97d30f975',
         'compartido_con_requerimiento': '3b6db25483183c65ce91586e',
+        'aprobacion_previa_version': 'fafc012065ab1933c3b54eb0',
+        'aprobacion_previa_vence': '8e9b4491993faad4d1b91c73',
     },
     'cumplimiento_de_requerimientos': {
         'relacion_id': '3481e18bf4ce9c7f82ed1eef',

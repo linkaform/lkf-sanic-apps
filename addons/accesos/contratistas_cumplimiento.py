@@ -174,14 +174,18 @@ class CumplimientoMixin:
         return bool(mapa and req_doc) and self._eqv_canon(req_doc, mapa) == self._eqv_canon(fila["requerimiento"]["id"], mapa)
 
     def _cum_estado(self, fila, cliente_id, cache):
-        """Estado calculado y documento que lo cubre (regla de la spec)."""
+        """Estado calculado y el documento más reciente (regla de la spec).
+
+        Uno nuevo que el cliente no ha aprobado, o que rechazó, no quita lo que ya
+        tenía aprobado: la fila sigue cumpliendo mientras aquello esté vigente. Se
+        regresa el nuevo, para que se vea que hay algo por revisar."""
         hoy = self._ctr_hoy().isoformat()
         p = fila["periodo"]
         if p["clave"] != "unico" and p["inicio"] > hoy:
             return "Por transcurrir", None
         f = self.ctr_f["documentos_de_cumplimiento"]
         suj = fila["sujeto"]
-        doc = None
+        nuevo = None
         for d in self._cum_documentos(suj["empresa"]["id"], cache):
             a = d.get("answers") or {}
             if not self._cum_mismo_requerimiento(str(a.get(f["requerimiento_id"]) or ""), fila, cache):
@@ -195,25 +199,34 @@ class CumplimientoMixin:
             # MX-02: solo cubre al cliente con quien se compartió.
             if cliente_id not in {str(x.get(f["compartido_con_id"]) or "") for x in a.get(f["compartido_con"]) or []}:
                 continue
-            doc = d
-            break
-        if not doc:
-            return ("Por subir" if p["vence"] < hoy else "En plazo"), None
-        a = doc.get("answers") or {}
-        decision = None
-        for apr in a.get(f["aprobaciones"]) or []:
-            if str(apr.get(f["aprobacion_cliente_id"]) or "") == cliente_id:
-                decision = label(DECISIONES, apr.get(f["aprobacion_decision"]))
-        if decision == "Rechazado":
-            return "Rechazado", doc
+            estado, aprobado = self._cum_estado_documento(a, cliente_id, p, hoy)
+            nuevo = nuevo or (estado, d)
+            if aprobado == "vigente":
+                return ("En ceros" if estado == "En ceros" else "Cumplido"), nuevo[1]
+            if aprobado == "vencido":  # lo último que aprobó ya venció: uno más viejo no lo revive
+                break
+        return nuevo or (("Por subir" if p["vence"] < hoy else "En plazo"), None)
+
+    def _cum_estado_documento(self, a, cliente_id, periodo, hoy):
+        """(estado del documento para ese cliente, cómo está lo que aprobó: "vigente",
+        "vencido" o None). Sin aprobar cuenta la versión anterior que sí aprobó."""
+        f = self.ctr_f["documentos_de_cumplimiento"]
+        # Lo de un año anterior se juzga al cierre de ese año: que el documento
+        # venza después no deja pendiente lo que ya se cumplió.
+        corte = min(hoy, f"{periodo['fin'][:4]}-12-31")
+
+        def vigencia(vence):
+            return "vigente" if not vence or str(vence)[:10] >= corte else "vencido"
+
+        apr = next((x for x in a.get(f["aprobaciones"]) or []
+                    if str(x.get(f["aprobacion_cliente_id"]) or "") == cliente_id), {})
+        decision = label(DECISIONES, apr.get(f["aprobacion_decision"]))
         if decision == "Aprobado":
-            vfin = a.get(f["vigencia_fin"])
-            # Lo de un año anterior se juzga al cierre de ese año: que el documento
-            # venza después no deja pendiente lo que ya se cumplió.
-            if vfin and str(vfin)[:10] < min(hoy, f"{p['fin'][:4]}-12-31"):
-                return "Vencido", doc
-            return ("En ceros" if a.get(f["en_ceros"]) == opt("Sí") else "Cumplido"), doc
-        return "Por revisar", doc
+            if vigencia(a.get(f["vigencia_fin"])) == "vencido":
+                return "Vencido", "vencido"
+            return ("En ceros" if a.get(f["en_ceros"]) == opt("Sí") else "Cumplido"), "vigente"
+        previa = vigencia(apr.get(f["aprobacion_previa_vence"])) if apr.get(f["aprobacion_previa_version"]) else None
+        return ("Rechazado" if decision == "Rechazado" else "Por revisar"), previa
 
     # ------------------------------------------------------ filas deseadas
 
