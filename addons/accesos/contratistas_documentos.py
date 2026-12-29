@@ -29,6 +29,7 @@ from datetime import datetime, timedelta
 
 import pytz
 import simplejson
+from dateutil.relativedelta import relativedelta
 
 from .contratistas_contratos import _fecha, _int, label, opt
 
@@ -67,8 +68,17 @@ def fecha_subida(valor, ahora):
     return fecha.strftime(formato) if fecha <= datetime.strptime(ahora, formato) + timedelta(days=1) else None
 
 
+def vence_por_emision(fecha, vigencia):
+    """Emisión (date) + la vigencia del requerimiento ({n, unidad}), en ISO; "" si no se puede calcular."""
+    vigencia = vigencia or {}
+    unidad = {"días": "days", "meses": "months", "años": "years"}.get(vigencia.get("unidad"))
+    if not (fecha and unidad and vigencia.get("n")):
+        return ""
+    return (fecha + relativedelta(**{unidad: _int(vigencia["n"], 0)})).isoformat()
+
+
 def doc_auto_decision(lectura, umbral, hoy, vigencia_fin=None, requerimiento_id=None, propietario_id=None,
-                      evaluar_dueno=True, en_ceros=False):
+                      evaluar_dueno=True, en_ceros=False, calculada=""):
     """Qué decide la IA con su lectura: (decision, motivo).
 
     `lectura` es la que hace la cuenta del cliente (nunca la que manda el
@@ -79,7 +89,8 @@ def doc_auto_decision(lectura, umbral, hoy, vigencia_fin=None, requerimiento_id=
     registro patronal, criterio sin respuesta, algo del prompt del cliente que
     no se cumple o no se pudo confirmar, `vigencia_fin` o `en_ceros` capturados que no salen en el
     archivo) queda Pendiente con su motivo, para el revisor. Sin evaluar_dueno (prueba de la
-    configuración) no revisa de quién es ni lo capturado. `hoy` y `vigencia_fin` en ISO (YYYY-MM-DD)."""
+    configuración) no revisa de quién es ni lo capturado. `calculada`: el vencimiento
+    según la emisión, para el archivo que no lo trae (un acuse). `hoy` y `vigencia_fin` en ISO (YYYY-MM-DD)."""
     if not umbral or not isinstance(lectura, dict):
         return None, ""
     if not lectura.get("legible"):
@@ -113,8 +124,10 @@ def doc_auto_decision(lectura, umbral, hoy, vigencia_fin=None, requerimiento_id=
                                      + (f" ({c['motivo']})." if c.get("motivo") else ".") for c in no_cumple)
     dudas = []
     # Cuenta la registrada: aprobar sin comparar dejaría entrar con una vigencia inventada.
-    if evaluar_dueno and leida != capturada:
-        dudas.append(f"La vigencia registrada ({capturada or 'ninguna'}) no coincide con la del archivo ({leida or 'no se lee'}).")
+    if evaluar_dueno and (leida or calculada) != capturada:
+        del_archivo = leida or (f"{calculada}, según su emisión y la vigencia del requerimiento" if calculada else "no se lee")
+        dudas.append(f"La vigencia registrada ({capturada or 'ninguna'}) no coincide con la del archivo "
+                     f"({del_archivo}).")
     if evaluar_dueno and en_ceros and not campos.get("en_ceros"):
         dudas.append("Se capturó en ceros y el archivo no lo dice.")
     errores = [x for x in lectura.get("alertas") or [] if isinstance(x, dict) and x.get("nivel") == "error"]
@@ -296,8 +309,15 @@ class DocumentosMixin:
         dueno_id = str(a.get(f["dueno_empleado_id"]) or "") or empresa_id
         lectura = self.analizar_documento(archivo, req_id, dueno_id if dueno_id != empresa_id else None,
                                           empresa_id=empresa_id)
+        campos, calculada = lectura.get("campos") or {}, ""
+        if a.get(f["vigencia_fin"]) and campos.get("vigencia_inicio") and not (
+                campos.get("vigencia_fin") or lectura.get("trae_vencimiento")):
+            # Un acuse solo trae su emisión: vence según el requerimiento de esta cuenta (subir_acuse).
+            req = self._ctr_get(self.REQUERIMIENTOS_FORM, req_id)
+            calculada = vence_por_emision(_fecha(campos["vigencia_inicio"]), self.req_out(req)["vigencia"] if req else None)
         decision, motivo = doc_auto_decision(lectura, umbral, self._ctr_hoy().isoformat(), a.get(f["vigencia_fin"]),
-                                             req_id, dueno_id, en_ceros=a.get(f["en_ceros"]) == opt("Sí"))
+                                             req_id, dueno_id, en_ceros=a.get(f["en_ceros"]) == opt("Sí"),
+                                             calculada=calculada)
         if not decision:
             return None
 
