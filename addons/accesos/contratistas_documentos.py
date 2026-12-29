@@ -25,7 +25,7 @@ RevisionDocumento en clave10/src/types/contratistas/contratos.ts.
 """
 import re
 from contextlib import nullcontext
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytz
 import simplejson
@@ -53,6 +53,18 @@ def _num(v):
         return float(v or 0)
     except (TypeError, ValueError):
         return 0.0
+
+
+def fecha_subida(valor, ahora):
+    """La fecha de una versión, o None si no se entiende o es futura: la pone la cuenta
+    del contratista y decide qué documento va primero. Con un día de margen: va en la hora
+    de quien subió, y quien la lee puede estar en otra zona."""
+    formato = "%Y-%m-%d %H:%M:%S"
+    try:
+        fecha = datetime.strptime(str(valor or ""), formato)
+    except ValueError:
+        return None
+    return fecha.strftime(formato) if fecha <= datetime.strptime(ahora, formato) + timedelta(days=1) else None
 
 
 def doc_auto_decision(lectura, umbral, hoy, vigencia_fin=None, requerimiento_id=None, propietario_id=None,
@@ -563,12 +575,13 @@ class DocumentosMixin:
     def _doc_recientes(self, rows):
         """De la subida más nueva a la más vieja. No por updated_at: comentar, compartir o
         sincronizar uno vencido lo pondría delante del vigente y la caseta no dejaría entrar."""
-        f = self.ctr_f["documentos_de_cumplimiento"]
+        f, ahora = self.ctr_f["documentos_de_cumplimiento"], self._doc_ahora()
 
         def subida(r):
             version = ((r.get("answers") or {}).get(f["versiones"]) or [{}])[-1]
             creado = str(r.get("created_at") or "")
-            return str(version.get(f["version_fecha"]) or creado), creado  # dos en el mismo segundo: el último creado
+            # Si se subieron en el mismo segundo, el último creado.
+            return fecha_subida(version.get(f["version_fecha"]), ahora) or creado, creado
 
         return sorted(rows, key=subida, reverse=True)
 
