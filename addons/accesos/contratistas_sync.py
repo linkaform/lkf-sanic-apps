@@ -1430,12 +1430,20 @@ class SyncContratosMixin(ColaSyncMixin):
         mia = next((a for a in ea.get(f["aprobaciones"]) or []
                     if str(a.get(f["aprobacion_cliente_id"]) or "") == cliente_id), None)
         version_nueva = len(x.get(f["versiones"]) or []) > len(ea.get(f["versiones"]) or [])
+        otro_destino = bool(ea) and yo._doc_cambio_destino(ea, x)
+        if not x.get(f["vigencia_fin"]):
+            # Allá no conocen la vigencia de este requerimiento: se calcula al recibirlo. Si es el mismo
+            # documento se queda la de aquí; si no, cada comentario lo regresaría a Pendiente.
+            con_la_mia = {**x, f["vigencia_fin"]: ea[f["vigencia_fin"]]} if ea.get(f["vigencia_fin"]) else x
+            if ea and not version_nueva and not otro_destino and not yo._doc_cambio_contenido(ea, con_la_mia):
+                x = con_la_mia
+            else:
+                yo._doc_poner_vencimiento(x)
         # Un rechazo solo se quita con una versión nueva.
         rechazado = bool(mia) and label(DECISIONES, mia.get(f["aprobacion_decision"])) == "Rechazado"
         # Una aprobación vale para el archivo y la vigencia que se revisaron...
         alterado = bool(ea) and not version_nueva and not rechazado and yo._doc_cambio_contenido(ea, x)
-        # ...y para el requerimiento, el dueño y el periodo.
-        otro_destino = bool(ea) and yo._doc_cambio_destino(ea, x)
+        # ...y para el requerimiento, el dueño y el periodo (otro_destino).
         pendiente = not mia or version_nueva or alterado or otro_destino
         if pendiente:
             # Lo que aquí ya se había aprobado sigue contando mientras se revisa la nueva.
