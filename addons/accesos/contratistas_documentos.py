@@ -77,6 +77,12 @@ def vence_por_emision(fecha, vigencia):
     return (fecha + relativedelta(**{unidad: _int(vigencia["n"], 0)})).isoformat()
 
 
+def trae_vencimiento(lectura):
+    """¿El archivo dice cuándo vence?, aunque no se haya entendido la fecha."""
+    campos = lectura.get("campos") if isinstance(lectura.get("campos"), dict) else {}
+    return bool(campos.get("vigencia_fin") or lectura.get("trae_vencimiento"))
+
+
 def doc_auto_decision(lectura, umbral, hoy, vigencia_fin=None, requerimiento_id=None, propietario_id=None,
                       evaluar_dueno=True, en_ceros=False, calculada="", vence=False):
     """Qué decide la IA con su lectura: (decision, motivo).
@@ -115,7 +121,8 @@ def doc_auto_decision(lectura, umbral, hoy, vigencia_fin=None, requerimiento_id=
     # Primero la que leyó la IA: la del contratista es captura suya.
     campos = lectura.get("campos") if isinstance(lectura.get("campos"), dict) else {}
     leida, capturada = str(campos.get("vigencia_fin") or "")[:10], str(vigencia_fin or "")[:10]
-    vfin = leida or capturada
+    # Si por su emisión sigue vigente, la registrada está en duda: no alcanza para rechazar.
+    vfin = leida or ("" if calculada and calculada >= hoy else capturada)
     if vfin and vfin < hoy:
         return "Rechazado", f"El documento venció el {vfin}."
     criterios = [c for c in lectura.get("criterios") or [] if isinstance(c, dict)]
@@ -658,6 +665,31 @@ class DocumentosMixin:
             a[f["lectura_ia"]] = simplejson.dumps(d["lectura_ia"], ensure_ascii=False)[:20000]
         return {k: v for k, v in a.items() if v is not None}
 
+    def _doc_lectura(self, a):
+        """La lectura de la IA guardada en el documento; {} si no hay o quedó cortada."""
+        try:
+            lectura = simplejson.loads(a.get(self.ctr_f["documentos_de_cumplimiento"]["lectura_ia"]) or "{}")
+        except (TypeError, ValueError):
+            return {}
+        return lectura if isinstance(lectura, dict) else {}
+
+    def _doc_poner_vencimiento(self, a):
+        """Al que solo trae su emisión (la que leyó la IA al subirlo) le pone cuándo vence según su
+        requerimiento: sin eso contaría para siempre al aprobarlo. Queda marcado en la lectura."""
+        f = self.ctr_f["documentos_de_cumplimiento"]
+        lectura = self._doc_lectura(a)
+        campos = lectura.get("campos") if isinstance(lectura.get("campos"), dict) else {}
+        # En un acuse la emisión la captura la persona: la IA pudo no leerla.
+        capturada = a.get(f["vigencia_inicio"]) if lectura.get("vence_calculado") else None
+        emision, req_id = _fecha(campos.get("vigencia_inicio")) or _fecha(capturada), str(a.get(f["requerimiento_id"]) or "")
+        if a.get(f["vigencia_fin"]) or not emision or trae_vencimiento(lectura) or not (req_id and self.REQUERIMIENTOS_FORM):
+            return
+        req = self._ctr_get(self.REQUERIMIENTOS_FORM, req_id)
+        vence = vence_por_emision(_fecha(a.get(f["vigencia_inicio"])) or emision, self.req_out(req)["vigencia"]) if req else ""
+        if vence:
+            a[f["vigencia_fin"]] = vence
+            a[f["lectura_ia"]] = simplejson.dumps({**lectura, "vence_calculado": vence}, ensure_ascii=False)
+
     def _doc_version(self, numero, archivo_lkf):
         f = self.ctr_f["documentos_de_cumplimiento"]
         return {f["version_numero"]: numero, f["version_archivo"]: archivo_lkf,
@@ -742,6 +774,7 @@ class DocumentosMixin:
             for k in ("vigencia_inicio", "vigencia_fin", "lectura_ia"):
                 a.pop(f[k], None)
             a.update(self._doc_datos_in(d))
+            self._doc_poner_vencimiento(a)
             if self._doc_cambio_destino(antes, a):  # le pusieron un periodo que no se aprobó
                 a[f["aprobaciones"]] = [{k: v for k, v in x.items() if k not in [f[p] for p in PREVIA]}
                                         for x in a[f["aprobaciones"]]]
@@ -799,6 +832,7 @@ class DocumentosMixin:
                 self._doc_error("El requerimiento no existe.", 404)
             a.update({f["requerimiento_id"]: req_id, f["requerimiento"]: nombre_req})
         a.update(self._doc_datos_in(d))  # antes de compartir: el periodo dice quién lo pide
+        self._doc_poner_vencimiento(a)
         if d.get("compartido_con") is None:
             clientes = self._eqv_clientes(a)  # solo los que piden este documento
         else:

@@ -34,7 +34,7 @@ from datetime import date
 
 from .contratistas_contratos import _fecha, _int, label, opt
 from .contratistas_cumplimiento import ESTADOS, ESTADOS_MANUALES, NO_PENDIENTE, periodos
-from .contratistas_documentos import vence_por_emision
+from .contratistas_documentos import trae_vencimiento, vence_por_emision
 
 PESTANAS_PERIODO = {"Mensual": "Mensuales", "Bimestral": "Bimestrales", "Trimestral": "Trimestrales",
                     "Cuatrimestral": "Cuatrimestrales", "Semestral": "Semestrales", "Anual": "Anuales"}
@@ -250,6 +250,8 @@ class CumplimientoDocumentalMixin:
                  "en_ceros": en_ceros}
         if x.get("lectura_ia") is not None:
             datos["lectura_ia"] = x["lectura_ia"]
+            if vence and isinstance(x["lectura_ia"], dict) and not trae_vencimiento(x["lectura_ia"]):
+                datos["lectura_ia"] = {**x["lectura_ia"], "vence_calculado": vence}  # ver _eqv_answers_para
         if p["clave"] != "unico":
             datos["periodo"] = {k: p[k] for k in ("clave", "inicio", "fin")}
         if previo:

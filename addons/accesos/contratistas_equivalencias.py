@@ -253,8 +253,11 @@ class EquivalenciasMixin:
         cliente_id = str(ra.get(fr["cliente_id"]) or "")
         contratos = self._doc_contratos_con(ra.get(fr["contratista_id"]), cliente_id)
 
-        def para(a):
-            a = self._doc_vista_cliente(a, cliente_id, contratos)
+        def para(mio):
+            a = self._doc_vista_cliente(mio, cliente_id, contratos)
+            fin, req = f["vigencia_fin"], f["requerimiento_id"]
+            if a.get(req) != mio.get(req) and a.get(fin) and a[fin] == self._doc_lectura(mio).get("vence_calculado"):
+                a.pop(fin)  # calculado con la vigencia de mi requerimiento: allá se calcula con la del suyo
             # Allá cada versión conserva el estatus que ese cliente le dio.
             ajenos = [f[k] for k in ("version_estatus", "version_motivo_rechazo", "version_decidio", "version_decidio_fecha")]
             a[f["versiones"]] = [{k: v for k, v in x.items() if k not in ajenos} for x in a.get(f["versiones"]) or []]
