@@ -679,7 +679,9 @@ class DocumentosMixin:
         f = self.ctr_f["documentos_de_cumplimiento"]
         lectura = self._doc_lectura(a)
         campos = lectura.get("campos") if isinstance(lectura.get("campos"), dict) else {}
-        emision, req_id = _fecha(campos.get("vigencia_inicio")), str(a.get(f["requerimiento_id"]) or "")
+        # En un acuse la emisión la captura la persona: la IA pudo no leerla.
+        capturada = a.get(f["vigencia_inicio"]) if lectura.get("vence_calculado") else None
+        emision, req_id = _fecha(campos.get("vigencia_inicio")) or _fecha(capturada), str(a.get(f["requerimiento_id"]) or "")
         if a.get(f["vigencia_fin"]) or not emision or trae_vencimiento(lectura) or not (req_id and self.REQUERIMIENTOS_FORM):
             return
         req = self._ctr_get(self.REQUERIMIENTOS_FORM, req_id)
