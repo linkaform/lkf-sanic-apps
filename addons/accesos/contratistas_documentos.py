@@ -536,7 +536,7 @@ class DocumentosMixin:
         for valor, campo in ((empresa_id, "dueno_empresa_id"), (empleado_id, "dueno_empleado_id")):
             if valor:
                 match[f"answers.{f[campo]}"] = str(valor)
-        rows = self._ctr_find(self.DOCUMENTOS_FORM, match, sort=[("updated_at", -1)])
+        rows = self._doc_recientes(self._ctr_find(self.DOCUMENTOS_FORM, match, sort=[("updated_at", -1)]))
         items = [self.doc_out(r, mi_empresa) for r in rows]
         # Requerimiento, contratos y búsqueda se filtran sobre lo que esta empresa puede ver: en
         # la consulta revelarían los de otro cliente, y no encontrarían el requerimiento suyo.
@@ -559,6 +559,18 @@ class DocumentosMixin:
         self._doc_requiere_forma()
         mi_empresa = self.ctr_empresa_activa_id()
         return self.doc_out(self._doc_visible(documento_id, mi_empresa), mi_empresa)
+
+    def _doc_recientes(self, rows):
+        """De la subida más nueva a la más vieja. No por updated_at: comentar, compartir o
+        sincronizar uno vencido lo pondría delante del vigente y la caseta no dejaría entrar."""
+        f = self.ctr_f["documentos_de_cumplimiento"]
+
+        def subida(r):
+            version = ((r.get("answers") or {}).get(f["versiones"]) or [{}])[-1]
+            creado = str(r.get("created_at") or "")
+            return str(version.get(f["version_fecha"]) or creado), creado  # dos en el mismo segundo: el último creado
+
+        return sorted(rows, key=subida, reverse=True)
 
     def _doc_siguiente_folio(self):
         f = self.ctr_f["documentos_de_cumplimiento"]
