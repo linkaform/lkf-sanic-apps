@@ -1368,7 +1368,7 @@ class SyncContratosMixin(ColaSyncMixin):
 
     def _sync_guardar_documento(self, yo, relacion_id, p):
         """(resultado, dueño, cliente), sin recalcular."""
-        from .contratistas_documentos import DECISIONES, fecha_subida
+        from .contratistas_documentos import DECISIONES, ESTATUS_DOC, fecha_subida
 
         f = self.ctr_f["documentos_de_cumplimiento"]
         fr = self.ctr_f["relaciones_entre_empresas"]
@@ -1430,12 +1430,16 @@ class SyncContratosMixin(ColaSyncMixin):
         mia = next((a for a in ea.get(f["aprobaciones"]) or []
                     if str(a.get(f["aprobacion_cliente_id"]) or "") == cliente_id), None)
         version_nueva = len(x.get(f["versiones"]) or []) > len(ea.get(f["versiones"]) or [])
-        # Una aprobación vale para el requerimiento, el dueño y el periodo con que se revisó.
+        # Un rechazo solo se quita con una versión nueva.
+        rechazado = bool(mia) and label(DECISIONES, mia.get(f["aprobacion_decision"])) == "Rechazado"
+        # Una aprobación vale para el archivo y la vigencia que se revisaron...
+        alterado = bool(ea) and not version_nueva and not rechazado and yo._doc_cambio_contenido(ea, x)
+        # ...y para el requerimiento, el dueño y el periodo.
         otro_destino = bool(ea) and yo._doc_cambio_destino(ea, x)
-        pendiente = not mia or version_nueva or otro_destino
+        pendiente = not mia or version_nueva or alterado or otro_destino
         if pendiente:
             # Lo que aquí ya se había aprobado sigue contando mientras se revisa la nueva.
-            previa = yo._doc_previa(mia, ea) if mia and version_nueva and not otro_destino else {}
+            previa = yo._doc_previa(mia, ea) if mia and (version_nueva or alterado) and not otro_destino else {}
             mia = {f["aprobacion_cliente_id"]: cliente_id, f["aprobacion_cliente"]: cliente,
                    f["aprobacion_decision"]: _opt("Pendiente"), **previa}
         x[f["aprobaciones"]] = [mia]
@@ -1452,8 +1456,15 @@ class SyncContratosMixin(ColaSyncMixin):
                 return {f["version_fecha"]: llega} if llega else {}
             return {f["version_fecha"]: llega or ahora}
 
+        def ya_vista(n, v):
+            if n >= len(aqui) or (alterado and n == len(x[f["versiones"]]) - 1):
+                return False
+            if label(ESTATUS_DOC, aqui[n].get(f["version_estatus"])) == "Rechazado":
+                return True  # cambiar el archivo no borra el motivo del rechazo
+            return yo._doc_url(v.get(f["version_archivo"])) == yo._doc_url(aqui[n].get(f["version_archivo"]))
+
         x[f["versiones"]] = [{**{k: y for k, y in v.items() if k not in (*propios, f["version_fecha"])},
-                              **({k: aqui[n][k] for k in propios if aqui[n].get(k)} if n < len(aqui)
+                              **({k: aqui[n][k] for k in propios if aqui[n].get(k)} if ya_vista(n, v)
                                  else {f["version_estatus"]: _opt("Por revisar")}),
                               **fecha_de(n, v)}
                              for n, v in enumerate(x.get(f["versiones"]) or [])]
@@ -1461,7 +1472,8 @@ class SyncContratosMixin(ColaSyncMixin):
         x[f["comentarios"]] = _juntar_comentarios(f, ea.get(f["comentarios"]), x.get(f["comentarios"]))
         x[f["estatus"]] = _opt(yo._doc_estatus(x))
         accion = yo.sync_yo_remoto().upsert(yo.DOCUMENTOS_FORM, documento_id, x, "sync_documento")
-        revision_ia = bool(pendiente and yo.get_umbral_ia()["umbral"])
+        # Lo alterado lo revisa una persona: la IA no compara la vigencia capturada con la que lee.
+        revision_ia = bool(pendiente and not alterado and yo.get_umbral_ia()["umbral"])
         return {"documento": documento_id, "accion": accion, "revision_ia": revision_ia}, dueno_id, cliente_id
 
     def _sync_in_decision_documento(self, yo, relacion_id, p):

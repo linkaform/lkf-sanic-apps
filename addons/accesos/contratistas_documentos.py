@@ -258,8 +258,8 @@ class DocumentosMixin:
 
         La lectura tarda (10-60 s) y corre sin `candado`; para guardar se
         vuelve a leer el registro dentro del candado y solo se aprueba si
-        sigue Pendiente con el mismo archivo y las mismas versiones (una
-        revisión manual o una versión nueva de mientras mandan)."""
+        sigue Pendiente con el mismo archivo, vigencia y versiones (una
+        revisión manual o lo que llegue mientras mandan)."""
         umbral = self.get_umbral_ia()["umbral"]
         propia = self.ctr_empresa_propia() if umbral else None
         if not propia or not getattr(self, "ai", None):
@@ -274,7 +274,9 @@ class DocumentosMixin:
                         if str(x.get(f["aprobacion_cliente_id"]) or "") == cliente_id), None)
             pendiente = bool(mia) and mia.get(f["aprobacion_decision"]) == opt("Pendiente")
             archivo = self._ctr_archivo(a.get(f["archivo"]))
-            firma = ((archivo or {}).get("file_url"), len(a.get(f["versiones"]) or []), a.get(f["requerimiento_id"]))
+            firma = ((archivo or {}).get("file_url"),
+                     [self._doc_url(v.get(f["version_archivo"])) for v in a.get(f["versiones"]) or []],
+                     *(a.get(f[k]) for k in ("requerimiento_id", "vigencia_inicio", "vigencia_fin", "en_ceros")))
             return a, mia, pendiente, archivo, firma
 
         a, mia, pendiente, archivo, firma = leer()
@@ -640,6 +642,22 @@ class DocumentosMixin:
     def _doc_cambio_destino(self, antes, ahora):
         f = self.ctr_f["documentos_de_cumplimiento"]
         return any(str(antes.get(f[k]) or "") != str(ahora.get(f[k]) or "") for k in DESTINO)
+
+    def _doc_url(self, archivo):
+        return (self._ctr_archivo(archivo) or {}).get("file_url") or ""
+
+    def _doc_cambio_contenido(self, antes, ahora):
+        """¿Cambió lo que el cliente revisó (archivos, vigencia o "en ceros") sin subir una
+        versión? Clave 10 siempre sube una: así solo llega si alteraron el registro."""
+        f = self.ctr_f["documentos_de_cumplimiento"]
+
+        def contenido(a):
+            return (self._doc_url(a.get(f["archivo"])),
+                    [self._doc_url(v.get(f["version_archivo"])) for v in a.get(f["versiones"]) or []],
+                    [str(a.get(f[k]) or "")[:10] for k in ("vigencia_inicio", "vigencia_fin")],
+                    a.get(f["en_ceros"]) == opt("Sí"))
+
+        return contenido(antes) != contenido(ahora)
 
     def _doc_mismo_destino(self, a, d):
         """Una versión nueva no cambia de requerimiento ni de periodo: si no, el
