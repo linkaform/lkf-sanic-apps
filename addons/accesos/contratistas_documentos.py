@@ -124,7 +124,8 @@ def doc_auto_decision(lectura, umbral, hoy, vigencia_fin=None, requerimiento_id=
                                      + (f" ({c['motivo']})." if c.get("motivo") else ".") for c in no_cumple)
     dudas = []
     # Cuenta la registrada: aprobar sin comparar dejaría entrar con una vigencia inventada.
-    if evaluar_dueno and (leida or calculada) != capturada:
+    sin_entender = not leida and lectura.get("trae_vencimiento")
+    if evaluar_dueno and (sin_entender or (leida or calculada) != capturada):
         del_archivo = leida or (f"{calculada}, según su emisión y la vigencia del requerimiento" if calculada else "no se lee")
         dudas.append(f"La vigencia registrada ({capturada or 'ninguna'}) no coincide con la del archivo "
                      f"({del_archivo}).")
@@ -310,7 +311,7 @@ class DocumentosMixin:
         lectura = self.analizar_documento(archivo, req_id, dueno_id if dueno_id != empresa_id else None,
                                           empresa_id=empresa_id)
         campos, calculada = lectura.get("campos") or {}, ""
-        if a.get(f["vigencia_fin"]) and campos.get("vigencia_inicio") and not (
+        if campos.get("vigencia_inicio") and not (
                 campos.get("vigencia_fin") or lectura.get("trae_vencimiento")):
             # Un acuse solo trae su emisión: vence según el requerimiento de esta cuenta (subir_acuse).
             req = self._ctr_get(self.REQUERIMIENTOS_FORM, req_id)
