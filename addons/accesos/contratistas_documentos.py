@@ -29,6 +29,7 @@ from datetime import datetime, timedelta
 
 import pytz
 import simplejson
+from dateutil.relativedelta import relativedelta
 
 from .contratistas_contratos import _fecha, _int, label, opt
 
@@ -67,8 +68,17 @@ def fecha_subida(valor, ahora):
     return fecha.strftime(formato) if fecha <= datetime.strptime(ahora, formato) + timedelta(days=1) else None
 
 
+def vence_por_emision(fecha, vigencia):
+    """Emisión (date) + la vigencia del requerimiento ({n, unidad}), en ISO; "" si no se puede calcular."""
+    vigencia = vigencia or {}
+    unidad = {"días": "days", "meses": "months", "años": "years"}.get(vigencia.get("unidad"))
+    if not (fecha and unidad and vigencia.get("n")):
+        return ""
+    return (fecha + relativedelta(**{unidad: _int(vigencia["n"], 0)})).isoformat()
+
+
 def doc_auto_decision(lectura, umbral, hoy, vigencia_fin=None, requerimiento_id=None, propietario_id=None,
-                      evaluar_dueno=True):
+                      evaluar_dueno=True, en_ceros=False, calculada="", vence=False):
     """Qué decide la IA con su lectura: (decision, motivo).
 
     `lectura` es la que hace la cuenta del cliente (nunca la que manda el
@@ -77,8 +87,11 @@ def doc_auto_decision(lectura, umbral, hoy, vigencia_fin=None, requerimiento_id=
     dueño, vencido o un criterio del requerimiento que no se cumple. Lo dudoso
     (confianza baja, requerimiento o dueño sin reconocer, alertas de RFC o
     registro patronal, criterio sin respuesta, algo del prompt del cliente que
-    no se cumple o no se pudo confirmar) queda Pendiente con su motivo, para el revisor. Sin
-    evaluar_dueno (prueba de la configuración) no revisa de quién es. `hoy` y `vigencia_fin` en ISO (YYYY-MM-DD)."""
+    no se cumple o no se pudo confirmar, `vigencia_fin` o `en_ceros` capturados que no salen en el
+    archivo) queda Pendiente con su motivo, para el revisor. Sin evaluar_dueno (prueba de la
+    configuración) no revisa de quién es ni lo capturado. `calculada`: el vencimiento
+    según la emisión, para el archivo que no lo trae (un acuse). `vence`: el
+    requerimiento pide vigencia; sin una fecha que la confirme queda Pendiente. `hoy` y `vigencia_fin` en ISO (YYYY-MM-DD)."""
     if not umbral or not isinstance(lectura, dict):
         return None, ""
     if not lectura.get("legible"):
@@ -100,7 +113,9 @@ def doc_auto_decision(lectura, umbral, hoy, vigencia_fin=None, requerimiento_id=
             return "Pendiente", "El documento parece ser de otra persona o empresa, sin certeza."
         return "Rechazado", "El documento es de otra persona o empresa."
     # Primero la que leyó la IA: la del contratista es captura suya.
-    vfin = str((lectura.get("campos") or {}).get("vigencia_fin") or vigencia_fin or "")[:10]
+    campos = lectura.get("campos") if isinstance(lectura.get("campos"), dict) else {}
+    leida, capturada = str(campos.get("vigencia_fin") or "")[:10], str(vigencia_fin or "")[:10]
+    vfin = leida or capturada
     if vfin and vfin < hoy:
         return "Rechazado", f"El documento venció el {vfin}."
     criterios = [c for c in lectura.get("criterios") or [] if isinstance(c, dict)]
@@ -108,11 +123,22 @@ def doc_auto_decision(lectura, umbral, hoy, vigencia_fin=None, requerimiento_id=
     if no_cumple:
         return "Rechazado", " ".join(f"No cumple: {c.get('texto') or 'criterio'}"
                                      + (f" ({c['motivo']})." if c.get("motivo") else ".") for c in no_cumple)
+    dudas = []
+    # Cuenta la registrada: aprobar sin comparar dejaría entrar con una vigencia inventada.
+    sin_confirmar = not (leida or calculada) and (vence or lectura.get("trae_vencimiento"))
+    if evaluar_dueno and sin_confirmar and not capturada:
+        dudas.append("No se registró cuándo vence y no se lee en el archivo"
+                     + (", pero el requerimiento pide vigencia." if vence else ", aunque parece traerlo."))
+    elif evaluar_dueno and (leida or calculada) != capturada:
+        del_archivo = leida or (f"{calculada}, según su emisión y la vigencia del requerimiento" if calculada else "no se lee")
+        dudas.append(f"La vigencia registrada ({capturada or 'ninguna'}) no coincide con la del archivo "
+                     f"({del_archivo}).")
+    if evaluar_dueno and en_ceros and not campos.get("en_ceros"):
+        dudas.append("Se capturó en ceros y el archivo no lo dice.")
     errores = [x for x in lectura.get("alertas") or [] if isinstance(x, dict) and x.get("nivel") == "error"]
     if errores:
-        return "Pendiente", " ".join(f"{x.get('titulo') or 'Alerta'}." for x in errores)
+        return "Pendiente", " ".join([*(f"{x.get('titulo') or 'Alerta'}." for x in errores), *dudas])
     sin_respuesta = [c for c in criterios if c.get("cumple") is None]
-    dudas = []
     if sin_respuesta:
         dudas.append("No se pudo confirmar: " + "; ".join(c.get("texto") or "criterio" for c in sin_respuesta) + ".")
     # El prompt del cliente nunca rechaza solo: es texto libre y se puede malinterpretar.
@@ -276,7 +302,7 @@ class DocumentosMixin:
             archivo = self._ctr_archivo(a.get(f["archivo"]))
             firma = ((archivo or {}).get("file_url"),
                      [self._doc_url(v.get(f["version_archivo"])) for v in a.get(f["versiones"]) or []],
-                     *(a.get(f[k]) for k in ("requerimiento_id", "vigencia_inicio", "vigencia_fin", "en_ceros")))
+                     *(a.get(f[k]) for k in (*DESTINO, "vigencia_inicio", "vigencia_fin", "en_ceros")))
             return a, mia, pendiente, archivo, firma
 
         a, mia, pendiente, archivo, firma = leer()
@@ -288,8 +314,16 @@ class DocumentosMixin:
         dueno_id = str(a.get(f["dueno_empleado_id"]) or "") or empresa_id
         lectura = self.analizar_documento(archivo, req_id, dueno_id if dueno_id != empresa_id else None,
                                           empresa_id=empresa_id)
+        campos, vigencia, calculada = lectura.get("campos") or {}, None, ""
+        if not campos.get("vigencia_fin"):
+            req = self._ctr_get(self.REQUERIMIENTOS_FORM, req_id)
+            vigencia = self.req_out(req)["vigencia"] if req else None  # None = permanente
+            if not lectura.get("trae_vencimiento"):
+                # Un acuse solo trae su emisión: vence según el requerimiento de esta cuenta (subir_acuse).
+                calculada = vence_por_emision(_fecha(campos.get("vigencia_inicio")), vigencia)
         decision, motivo = doc_auto_decision(lectura, umbral, self._ctr_hoy().isoformat(), a.get(f["vigencia_fin"]),
-                                             req_id, dueno_id)
+                                             req_id, dueno_id, en_ceros=a.get(f["en_ceros"]) == opt("Sí"),
+                                             calculada=calculada, vence=bool(vigencia))
         if not decision:
             return None
 
@@ -314,6 +348,8 @@ class DocumentosMixin:
                 ultima = {**versiones[-1], f["version_estatus"]: opt(estatus)}
                 if decision == "Rechazado":
                     ultima[f["version_motivo_rechazo"]] = motivo
+                elif decision == "Aprobado":
+                    ultima.pop(f["version_motivo_rechazo"], None)
                 if decision != "Pendiente":
                     ultima = self._doc_decidio(ultima, "IA")
                 a[f["versiones"]] = versiones[:-1] + [ultima]

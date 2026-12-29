@@ -32,10 +32,9 @@ import unicodedata
 import zipfile
 from datetime import date
 
-from dateutil.relativedelta import relativedelta
-
 from .contratistas_contratos import _fecha, _int, label, opt
 from .contratistas_cumplimiento import ESTADOS, ESTADOS_MANUALES, NO_PENDIENTE, periodos
+from .contratistas_documentos import vence_por_emision
 
 PESTANAS_PERIODO = {"Mensual": "Mensuales", "Bimestral": "Bimestrales", "Trimestral": "Trimestrales",
                     "Cuatrimestral": "Cuatrimestrales", "Semestral": "Semestrales", "Anual": "Anuales"}
@@ -243,9 +242,7 @@ class CumplimientoDocumentalMixin:
         en_ceros = bool(x.get("en_ceros"))
         if en_ceros and norm["periodicidad"] != "Cuatrimestral":
             self._cd_error("La declaración en ceros solo aplica a obligaciones cuatrimestrales.")
-        vig = out.get("vigencia") or {}
-        unidad = {"días": "days", "meses": "months", "años": "years"}.get(vig.get("unidad"))
-        vence = (fecha + relativedelta(**{unidad: _int(vig.get("n"), 0)})).isoformat() if vig.get("n") and unidad else ""
+        vence = vence_por_emision(fecha, out.get("vigencia"))
         mi_empresa = self.ctr_empresa_activa_id()
         _, docs, _ = self._cd_contexto(mi_empresa)
         previo = docs.get((out["id"], p["clave"]))

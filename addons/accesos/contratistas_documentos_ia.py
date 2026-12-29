@@ -349,6 +349,7 @@ class DocumentosIAMixin:
                                            f"{' en el periodo ' + campos['periodo'] if campos.get('periodo') else ''}. "
                                            "Puedes reemplazarlo o conservar ambos."})
 
+        extraccion = ia.get("extraccion") if isinstance(ia.get("extraccion"), dict) and legible else {}
         tipo_doc = label(TIPOS_DOCUMENTO, ia.get("tipo_documento")) or ia.get("tipo_documento")
         return {
             "legible": legible,
@@ -364,5 +365,8 @@ class DocumentosIAMixin:
             "esperado_en_lista": bool(requerimiento_id) and requerimiento_id in req_por_id,
             "campos": campos,
             "alertas": alertas,
-            "extraccion": ia.get("extraccion") if isinstance(ia.get("extraccion"), dict) and legible else {},
+            "extraccion": extraccion,
+            # Aunque no se entienda la fecha o venga en otro campo: así no se calcula por la emisión.
+            "trae_vencimiento": bool(campos_ia.get("vigencia_fin")
+                                     or any(extraccion.get(k) for k in ("fecha_vencimiento", "fin", "vigencia"))),
         }
