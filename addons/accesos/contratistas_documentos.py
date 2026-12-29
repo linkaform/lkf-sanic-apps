@@ -49,6 +49,10 @@ UMBRAL_IA_MIN, UMBRAL_IA_MAX = 70, 95
 UMBRAL_IA_PRUEBA = 85  # probar la configuración con la IA apagada
 
 
+# Criterio del requerimiento que habla de fechas ("Está vigente a la fecha de carga").
+CRITERIO_VIGENCIA = re.compile(r"\b(vigen|venc|venz|caduc|expir)", re.IGNORECASE)
+
+
 def _num(v):
     try:
         return float(v or 0)
@@ -90,7 +94,8 @@ def doc_auto_decision(lectura, umbral, hoy, vigencia_fin=None, requerimiento_id=
     `lectura` es la que hace la cuenta del cliente (nunca la que manda el
     contratista). Sin umbral no decide nada (None, ""). Rechaza solo cuando
     está segura (confianza >= umbral): ilegible, otro requerimiento, otro
-    dueño, vencido o un criterio del requerimiento que no se cumple. Lo dudoso
+    dueño, vencido o un criterio del requerimiento que no se cumple (salvo el de
+    vigencia si por la fecha leída sigue vigente). Lo dudoso
     (confianza baja, requerimiento o dueño sin reconocer, alertas de RFC o
     registro patronal, criterio sin respuesta, algo del prompt del cliente que
     no se cumple o no se pudo confirmar, `vigencia_fin` o `en_ceros` capturados que no salen en el
@@ -127,10 +132,15 @@ def doc_auto_decision(lectura, umbral, hoy, vigencia_fin=None, requerimiento_id=
         return "Rechazado", f"El documento venció el {vfin}."
     criterios = [c for c in lectura.get("criterios") or [] if isinstance(c, dict)]
     no_cumple = [c for c in criterios if c.get("cumple") is False]
+    # La IA a veces da por vencido uno que, por la fecha que ella misma leyó, sigue vigente.
+    vence_el = leida or calculada
+    contradice = [c for c in no_cumple if vence_el and vence_el >= hoy and CRITERIO_VIGENCIA.search(str(c.get("texto") or ""))]
+    no_cumple = [c for c in no_cumple if c not in contradice]
     if no_cumple:
         return "Rechazado", " ".join(f"No cumple: {c.get('texto') or 'criterio'}"
                                      + (f" ({c['motivo']})." if c.get("motivo") else ".") for c in no_cumple)
-    dudas = []
+    dudas = [f"La IA dice que no cumple: {c['texto']}" + (f" ({c['motivo']})" if c.get("motivo") else "")
+             + f", pero el archivo vence el {vence_el}." for c in contradice]
     # Cuenta la registrada: aprobar sin comparar dejaría entrar con una vigencia inventada.
     sin_confirmar = not (leida or calculada) and (vence or lectura.get("trae_vencimiento"))
     if evaluar_dueno and sin_confirmar and not capturada:
