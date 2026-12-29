@@ -153,12 +153,13 @@ class CumplimientoMixin:
         return cache[key]
 
     def _cum_documentos(self, empresa_id, cache):
-        """Documentos de la empresa sujeto, del más reciente al más viejo."""
+        """Documentos de la empresa sujeto, de la subida más nueva a la más vieja."""
         key = f"docs:{empresa_id}"
         if key not in cache:
             f = self.ctr_f["documentos_de_cumplimiento"]
-            cache[key] = self._ctr_find(self.DOCUMENTOS_FORM, {f"answers.{f['dueno_empresa_id']}": empresa_id},
-                                        sort=[("updated_at", -1)]) if self.DOCUMENTOS_FORM else []
+            cache[key] = self._doc_recientes(self._ctr_find(
+                self.DOCUMENTOS_FORM, {f"answers.{f['dueno_empresa_id']}": empresa_id},
+                sort=[("updated_at", -1)])) if self.DOCUMENTOS_FORM else []
         return cache[key]
 
     # ------------------------------------------------------------ estado

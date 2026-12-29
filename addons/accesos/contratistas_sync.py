@@ -1368,7 +1368,7 @@ class SyncContratosMixin(ColaSyncMixin):
 
     def _sync_guardar_documento(self, yo, relacion_id, p):
         """(resultado, dueño, cliente), sin recalcular."""
-        from .contratistas_documentos import DECISIONES
+        from .contratistas_documentos import DECISIONES, fecha_subida
 
         f = self.ctr_f["documentos_de_cumplimiento"]
         fr = self.ctr_f["relaciones_entre_empresas"]
@@ -1440,11 +1440,22 @@ class SyncContratosMixin(ColaSyncMixin):
                    f["aprobacion_decision"]: _opt("Pendiente"), **previa}
         x[f["aprobaciones"]] = [mia]
         # El estatus de cada versión es el de aquí: el de allá puede ser la decisión de otro cliente.
-        aqui = ea.get(f["versiones"]) or []
+        aqui, ahora = ea.get(f["versiones"]) or [], yo._doc_ahora()
         propios = tuple(f[k] for k in ("version_estatus", "version_motivo_rechazo", "version_decidio", "version_decidio_fecha"))
-        x[f["versiones"]] = [{**{k: y for k, y in v.items() if k not in propios},
+
+        def fecha_de(n, v):
+            # Decide cuál documento cuenta: la que ya se tenía no cambia. La de una versión nueva
+            # se cree si no es futura: llegan en lotes y sin ella no se sabría cuál se subió después.
+            llega = fecha_subida(v.get(f["version_fecha"]), ahora)
+            if n < len(aqui):
+                llega = fecha_subida(aqui[n].get(f["version_fecha"]), ahora) or llega
+                return {f["version_fecha"]: llega} if llega else {}
+            return {f["version_fecha"]: llega or ahora}
+
+        x[f["versiones"]] = [{**{k: y for k, y in v.items() if k not in (*propios, f["version_fecha"])},
                               **({k: aqui[n][k] for k in propios if aqui[n].get(k)} if n < len(aqui)
-                                 else {f["version_estatus"]: _opt("Por revisar")})}
+                                 else {f["version_estatus"]: _opt("Por revisar")}),
+                              **fecha_de(n, v)}
                              for n, v in enumerate(x.get(f["versiones"]) or [])]
         # Comentarios: se juntan los de las dos cuentas (sin repetir).
         x[f["comentarios"]] = _juntar_comentarios(f, ea.get(f["comentarios"]), x.get(f["comentarios"]))

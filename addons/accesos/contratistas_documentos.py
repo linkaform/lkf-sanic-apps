@@ -25,7 +25,7 @@ RevisionDocumento en clave10/src/types/contratistas/contratos.ts.
 """
 import re
 from contextlib import nullcontext
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytz
 import simplejson
@@ -53,6 +53,18 @@ def _num(v):
         return float(v or 0)
     except (TypeError, ValueError):
         return 0.0
+
+
+def fecha_subida(valor, ahora):
+    """La fecha de una versión, o None si no se entiende o es futura: la pone la cuenta
+    del contratista y decide qué documento va primero. Con un día de margen: va en la hora
+    de quien subió, y quien la lee puede estar en otra zona."""
+    formato = "%Y-%m-%d %H:%M:%S"
+    try:
+        fecha = datetime.strptime(str(valor or ""), formato)
+    except ValueError:
+        return None
+    return fecha.strftime(formato) if fecha <= datetime.strptime(ahora, formato) + timedelta(days=1) else None
 
 
 def doc_auto_decision(lectura, umbral, hoy, vigencia_fin=None, requerimiento_id=None, propietario_id=None,
@@ -536,7 +548,7 @@ class DocumentosMixin:
         for valor, campo in ((empresa_id, "dueno_empresa_id"), (empleado_id, "dueno_empleado_id")):
             if valor:
                 match[f"answers.{f[campo]}"] = str(valor)
-        rows = self._ctr_find(self.DOCUMENTOS_FORM, match, sort=[("updated_at", -1)])
+        rows = self._doc_recientes(self._ctr_find(self.DOCUMENTOS_FORM, match, sort=[("updated_at", -1)]))
         items = [self.doc_out(r, mi_empresa) for r in rows]
         # Requerimiento, contratos y búsqueda se filtran sobre lo que esta empresa puede ver: en
         # la consulta revelarían los de otro cliente, y no encontrarían el requerimiento suyo.
@@ -559,6 +571,19 @@ class DocumentosMixin:
         self._doc_requiere_forma()
         mi_empresa = self.ctr_empresa_activa_id()
         return self.doc_out(self._doc_visible(documento_id, mi_empresa), mi_empresa)
+
+    def _doc_recientes(self, rows):
+        """De la subida más nueva a la más vieja. No por updated_at: comentar, compartir o
+        sincronizar uno vencido lo pondría delante del vigente y la caseta no dejaría entrar."""
+        f, ahora = self.ctr_f["documentos_de_cumplimiento"], self._doc_ahora()
+
+        def subida(r):
+            version = ((r.get("answers") or {}).get(f["versiones"]) or [{}])[-1]
+            creado = str(r.get("created_at") or "")
+            # Si se subieron en el mismo segundo, el último creado.
+            return fecha_subida(version.get(f["version_fecha"]), ahora) or creado, creado
+
+        return sorted(rows, key=subida, reverse=True)
 
     def _doc_siguiente_folio(self):
         f = self.ctr_f["documentos_de_cumplimiento"]

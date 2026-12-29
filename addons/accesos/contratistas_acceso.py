@@ -237,7 +237,7 @@ class AccesoContratistasMixin(QrTemporalMixin):
         except Exception as e:  # noqa: BLE001
             print(f"[caseta] documentos del empleado {empleado_id}: {e}")
             return []
-        # Uno por requerimiento, el más reciente (vienen por updated_at descendente).
+        # Uno por requerimiento, el más reciente (vienen de la subida más nueva a la más vieja).
         out, vistos = [], set()
         for d in docs:
             req = (d.get("requerimiento") or {}).get("id") or d["id"]
