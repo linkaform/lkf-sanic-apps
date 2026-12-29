@@ -1472,7 +1472,7 @@ class SyncContratosMixin(ColaSyncMixin):
         x[f["comentarios"]] = _juntar_comentarios(f, ea.get(f["comentarios"]), x.get(f["comentarios"]))
         x[f["estatus"]] = _opt(yo._doc_estatus(x))
         accion = yo.sync_yo_remoto().upsert(yo.DOCUMENTOS_FORM, documento_id, x, "sync_documento")
-        # Lo alterado lo revisa una persona: la IA no compara la vigencia capturada con la que lee.
+        # Lo alterado lo revisa una persona.
         revision_ia = bool(pendiente and not alterado and yo.get_umbral_ia()["umbral"])
         return {"documento": documento_id, "accion": accion, "revision_ia": revision_ia}, dueno_id, cliente_id
 
