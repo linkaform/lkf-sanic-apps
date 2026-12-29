@@ -20465,6 +20465,25 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Invi
                     'status_code': 400,
                 })
 
+    def _pdf_inspeccion_tractor(self, record):
+        """PDF de la inspección de entrada del tractor, en formato de campo archivo.
+        Usa la plantilla propia ligada a la forma (las genéricas de LinkaForm no
+        tienen owner). Sin inspección o sin plantilla regresa [] y el aviso sale
+        sin adjunto."""
+        url = next((i.get('url') for i in record.get('inspecciones') or [] if i.get('tipo') == 'tractor'), None)
+        if not url:
+            return []
+        inspeccion_id = url.rsplit('/', 1)[-1]
+        inspeccion = self.cr.find_one({'_id': ObjectId(inspeccion_id)}, {'form_id': 1}) or {}
+        templates = self.lkf_api.get_pdf_templates(inspeccion.get('form_id')) or []
+        template_id = next((t['id'] for t in templates if t.get('owner')), None)
+        if not template_id:
+            return []
+        pdf = self.get_pdf_seg(inspeccion_id, template_id=template_id).get('json') or {}
+        if not pdf.get('download_url'):
+            self.LKFException({'title': 'No se pudo generar el PDF de la inspección', 'status_code': 400})
+        return [{'file_name': f"{pdf['file_name']}.pdf", 'file_url': pdf['download_url']}]
+
     def send_aviso_correo_transportista(self, record_id, email_to):
         if not email_to:
             self.LKFException({'title': 'Se requiere al menos un correo destinatario', 'status_code': 400})
@@ -20477,6 +20496,7 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Invi
         folio = record.get('folio', '')
         titulo = f'Proceso de transportista terminado — Folio {folio}'
         tf = self.envio_notificacion_transportista_fields
+        adjunto = self._pdf_inspeccion_tractor(record)
 
         for email in emails:
             metadata = self.lkf_api.get_metadata(form_id=self.ENVIO_DE_NOTIFICACIONES_FORM)
@@ -20508,6 +20528,8 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Invi
                 tf['fecha_hora_descarga']:   record.get('fecha_hora_descarga', ''),
                 tf['fecha_hora_terminado']:  record.get('fecha_hora_terminado', ''),
             }
+            if adjunto:
+                answers[tf['documento_adjunto']] = adjunto
             metadata.update({'answers': answers})
             res = self.lkf_api.post_forms_answers(metadata)
             if res.get('status_code') not in [200, 201, 202]:

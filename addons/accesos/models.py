@@ -1728,6 +1728,7 @@ class AccesosModel(Base):
             'fecha_hora_ingreso':    '6a7775df8997b1604c8d34b6',
             'fecha_hora_descarga':   '6a7775df8997b1604c8d34b7',
             'fecha_hora_terminado':  '6a7775df8997b1604c8d34b8',
+            'documento_adjunto':     '6a7775df8997b1604c8d34b9',
         }
 
         ### Offline sync (migrado de offline_services.py / lkf_addons.addons.accesos.app) ###
