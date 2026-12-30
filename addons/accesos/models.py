@@ -1545,7 +1545,22 @@ class AccesosModel(Base):
             'cantidad_acumulada_desglose': '6a6a4b64c6fd2eaaf5f8c0b9',
         }
 
+        # Datos del transportista que save_inspecciones copia de la bitácora a la
+        # inspección CTPAT de tractor, para su PDF. No los captura el guardia:
+        # get_form_fields no los regresa.
+        self.inspeccion_tractor_datos_bitacora_fields = {
+            'linea_transportista': '6b35562b902cc75ceb28db48',
+            'placas': '6b35562b902cc75ceb28db49',
+            'chofer': '6b35562b902cc75ceb28db4a',
+            'factura_orden_de_compra': '6b35562b902cc75ceb28db4b',
+            'procedencia': '6b35562b902cc75ceb28db4c',
+            'fecha_de_entrada': '6b35562b902cc75ceb28db4d',
+            'tipo_de_operacion': '6b35562b902cc75ceb28db4e',
+        }
+
         self.inspeccion_entrada_tractor_fields = {
+            **self.inspeccion_tractor_datos_bitacora_fields,
+
             'defensa': '20e7950eaac0054dbb8ca133',
             'defensa_comentarios': '7aa52ec9ded1f199a3bfa307',
             'defensa_evidencia': '529623abe2be9e64816dec78',

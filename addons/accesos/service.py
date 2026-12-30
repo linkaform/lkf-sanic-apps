@@ -19812,6 +19812,50 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Invi
 
         return {'status_code': 200, 'msg': 'OK'}
 
+    def _datos_bitacora_para_inspeccion(self, record_id):
+        """Datos del transportista que se copian de la bitácora a la inspección CTPAT
+        de tractor, por field_id de la inspección. Solo los campos que la forma de la
+        cuenta ya tiene. Son opcionales: ante cualquier error regresa {} y la
+        inspección se guarda sin ellos."""
+        f_bit = self.bitacora_transportista_fields
+        f_ins = self.inspeccion_tractor_datos_bitacora_fields
+        origen = {
+            'linea_transportista':     'empresa_transportista',
+            'placas':                  'placas_de_vehiculo',
+            'chofer':                  'conductor',
+            'factura_orden_de_compra': 'orden_de_compra',
+            'procedencia':             'procedencia',
+            'fecha_de_entrada':        'fecha_hora_ingreso',
+            'tipo_de_operacion':       'tipo_de_operacion',
+        }
+        try:
+            forma = self.lkf_api.get_form_id_fields(self.INSPECCION_ENTRADA_CTPAT_TRACTOR)
+            en_forma = {c.get('field_id') for c in (forma[0] if forma else {}).get('fields', [])}
+            if not en_forma.intersection(f_ins.values()):
+                return {}
+            bitacora = self.cr.find_one({
+                '_id': ObjectId(record_id),
+                'form_id': self.BITACORA_TRANSPORTISTAS,
+                'deleted_at': {'$exists': False},
+            }, {'answers': 1}) or {}
+            respuestas = bitacora.get('answers') or {}
+            datos = {}
+            for campo, campo_bitacora in origen.items():
+                valor = str(respuestas.get(f_bit[campo_bitacora]) or '').strip()
+                if valor and f_ins[campo] in en_forma:
+                    datos[f_ins[campo]] = valor
+            # LinkaForm rechaza todo el registro si la fecha no trae este formato.
+            fecha = datos.get(f_ins['fecha_de_entrada'])
+            if fecha:
+                try:
+                    datetime.strptime(fecha, '%Y-%m-%d %H:%M:%S')
+                except ValueError:
+                    datos.pop(f_ins['fecha_de_entrada'])
+            return datos
+        except Exception as e:
+            print(f'No se pudieron copiar los datos de la bitácora a la inspección: {e}')
+            return {}
+
     def save_inspecciones(self, record_id, data):
         f_bit = self.bitacora_transportista_fields
 
@@ -19902,6 +19946,9 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Invi
                     {'file_name': ev['file_name'], 'file_url': ev['file_url']}
                     for ev in evidencias
                 ]
+
+            if tipo_base == 'tractor' and es_default:
+                answers.update(self._datos_bitacora_para_inspeccion(record_id))
 
             metadata = self.lkf_api.get_metadata(form_id=form_id)
             inspeccion_id = self.object_id()
@@ -20232,6 +20279,10 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Invi
         if isinstance(form_ids, str):
             form_ids = [form_ids]
 
+        # Los llena el back al guardar: si llegaran a web o app, saldrían como
+        # comentario general de la inspección.
+        ocultos = set(self.inspeccion_tractor_datos_bitacora_fields.values())
+
         def normaliza_field(field):
             return {
                 'field_id':   field.get('field_id'),
@@ -20253,14 +20304,14 @@ class Accesos(TareasDiariasMixin, AccesoContratistasMixin, ConexionesMixin, Invi
                 pages = [
                     {
                         'page_name': page.get('page_name', ''),
-                        'fields': [normaliza_field(f) for f in page.get('page_fields', [])],
+                        'fields': [normaliza_field(f) for f in page.get('page_fields', []) if f.get('field_id') not in ocultos],
                     }
                     for page in form_pages
                 ]
             else:
                 pages = [{
                     'page_name': '',
-                    'fields': [normaliza_field(f) for f in form.get('fields', [])],
+                    'fields': [normaliza_field(f) for f in form.get('fields', []) if f.get('field_id') not in ocultos],
                 }]
 
             resultado.append({'form_id': form_id, 'pages': pages})
